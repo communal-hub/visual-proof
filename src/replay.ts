@@ -1,25 +1,30 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import sharp from 'sharp';
 import type { Config } from './config.js';
 import { readClip, resampleClip, type ClipManifest } from './motion.js';
-import { parseSidecarRoute, sidecarName } from './sidecar.js';
-import type { Frame } from './timeline.js';
+import { compareStills, imageSize, renderShot, screenShots, type Badge, type Change, type ReplayScreen, type Shot, type Size } from './storyboard.js';
+
+export type { ReplayScreen } from './storyboard.js';
 
 /**
- * The replay video (A3 compositor): the session's frames in the order they were captured, each shown for a
- * moment on a fixed canvas, with a caption bar. Built with ffmpeg when it is on PATH; never a failure when
- * it is not.
+ * The replay video (v0.14): the change, one headline at a time. A screen with a merge-base still is shown before,
+ * then after, on the part of the page that changed, with the change outlined; a recorded sidecar scenario plays
+ * as its clip. A bar under the picture says which screen this is and what it should show. Built with ffmpeg when it
+ * is on PATH; never a failure when it is not.
  */
 
-/** Height of the caption bar under the stills (px). */
-export const CAPTION_BAR = 36;
+/** Height of the bar under the picture (px): the screen on one line, what it should show on the next. */
+export const CAPTION_BAR = 64;
 /** Output frame rate. Stills are static, so a low rate keeps the encode quick and the file small. */
 export const REPLAY_FPS = 10;
 /** Output frame rate when the replay has motion clips (v0.9): smooth enough for a gliding cursor. */
 export const MOTION_FPS = 25;
-/** At most this much motion (ms) goes into one replay; older clips beyond it show as their stills. */
+/** At most this much motion (ms) goes into one replay; scenarios beyond it show as their stills. */
 export const MAX_MOTION_MS = 120_000;
+/** Units (half a `secondsPerFrame` each) the closing card shows for. */
+export const UNITS_CARD = 3;
 
 export interface FfmpegInfo {
   found: boolean;
@@ -162,330 +167,144 @@ export function escapeFilterValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'");
 }
 
-// ---- frames and captions -----------------------------------------------------------
+// ---- text ----------------------------------------------------------------------------
 
-/** The latest `max` frames whose PNG exists, oldest first (the order they were captured in). */
-export function selectReplayFrames(frames: Frame[], hasPng: (frame: Frame) => boolean, max: number): Frame[] {
-  return frames.filter(hasPng).slice(-max);
+const PUNCTUATION: Array<[RegExp, string]> = [
+  [/[\u2018\u2019]/g, "'"],
+  [/[\u201c\u201d]/g, '"'],
+  [/[\u2013\u2014]/g, '-'],
+  [/\u2026/g, '...'],
+  [/\u2192/g, '->'],
+  [/\u00b7/g, '-'],
+  [/\u00a0/g, ' '],
+];
+
+/** Text a bitmap font can draw on one line: common typographic punctuation as ASCII, anything else outside it as `?`. */
+export function plainText(text: string): string {
+  let out = text.replace(/\s+/g, ' ').trim();
+  for (const [from, to] of PUNCTUATION) out = out.replace(from, to);
+  return out.replace(/[^\x20-\x7e]/g, '?');
 }
 
-/** `HH:MM:SS` (UTC) of an ISO timestamp. */
-export function clockTime(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '--:--:--' : d.toISOString().slice(11, 19);
-}
-
-/** What the caption bar says about a frame: the route or the scenario and still, its source file, and when. */
-export function captionText(frame: Pick<Frame, 'route' | 'sourceFile' | 'at' | 'status'>): string {
-  const sidecar = parseSidecarRoute(frame.route);
-  const label = sidecar ? `sidecar ${sidecarName(sidecar.file)} / ${sidecar.still}` : frame.route;
-  const parts = [label];
-  if (frame.status !== 'clean') parts[0] += ` [${frame.status}]`;
-  if (frame.sourceFile) parts.push(frame.sourceFile);
-  parts.push(clockTime(frame.at));
-  // Control characters and anything a bitmap font may lack must not break the filter or draw boxes.
-  return parts.join('   |   ').replace(/[^\x20-\x7e]/g, '?');
-}
-
-/** Width and height from a PNG's IHDR chunk, or null for anything else. */
-export function pngSize(file: string): { width: number; height: number } | null {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(file, 'r');
-    const head = Buffer.alloc(24);
-    if (fs.readSync(fd, head, 0, 24, 0) < 24) return null;
-    if (head.readUInt32BE(0) !== 0x89504e47 || head.toString('ascii', 12, 16) !== 'IHDR') return null;
-    return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
+/** Cut `text` to what fits `width` px at `fontsize`, less `reserved` px (an estimate: drawtext cannot wrap or measure for us). */
+export function fitText(text: string, width: number, fontsize: number, reserved = 0): string {
+  const max = Math.max(8, Math.floor((width - 2 * TEXT_X - reserved) / (fontsize * 0.58)));
+  return text.length > max ? `${text.slice(0, max - 3).trimEnd()}...` : text;
 }
 
 const even = (n: number): number => Math.max(2, Math.floor(n / 2) * 2);
 
-export interface Canvas {
-  width: number;
-  /** Height of the picture area; the caption bar is added below it. */
-  height: number;
-}
+// ---- the filter chain ----------------------------------------------------------------
 
-/** Width = viewport width; height = the tallest frame, capped at `maxHeight`. Both even (yuv420p). */
-export function replayCanvas(sizes: Array<{ width: number; height: number } | null>, viewport: { width: number; height: number }, maxHeight: number): Canvas {
-  const tallest = Math.max(viewport.height, ...sizes.map((s) => s?.height ?? 0));
-  return { width: even(viewport.width), height: even(Math.min(tallest, maxHeight)) };
-}
+const TEXT_X = 14;
+const BAR_FONT = 18;
+const BADGE_FONT = 20;
+/** Width kept free at the right end of the bar for the widest badge (px). */
+const BADGE_ROOM = 250;
+const CARD_FONT = 28;
+const CARD_LINE = 46;
 
-/** A caption text file and the seconds of output it shows for. */
-export interface CaptionWindow {
+const BADGE_COLORS: Record<Badge, string> = {
+  BEFORE: '0x4b5563',
+  AFTER: '0x15803d',
+  'AFTER 2x': '0x15803d',
+  NEW: '0x1d4ed8',
+  'NO VISIBLE CHANGE': '0xb45309',
+};
+
+/** A text file drawn while `from <= t < to` (seconds of the part it is in). */
+export interface Overlay {
+  /** `label` and `text` are the two lines of the bar, `badge` sits at its right end (never on the page), `card` lines are centred on the picture. */
+  kind: 'label' | 'text' | 'badge' | 'card';
   file: string;
   from: number;
   to: number;
+  badge?: Badge;
+  /** `card` only: which line this is, of how many. */
+  line?: number;
+  lines?: number;
 }
 
 export interface FilterScriptInput {
-  canvas: Canvas;
-  /** One caption text file per frame, in order; omit to build without the caption bar. */
-  captions?: string[];
-  /** Captions by time instead of per frame (motion clips); used when `captions` is absent. */
-  windows?: CaptionWindow[];
-  /** Seconds each frame is shown (captions switch at the midpoints between frame timestamps). */
-  secondsPerFrame?: number;
+  canvas: Size;
+  /** What is written on the video; omit to build without the bar (ffmpeg cannot draw text). */
+  overlays?: Overlay[];
   fontfile?: string;
 }
 
 /**
- * The video filter chain: scale each frame to fit the canvas (never enlarging past it), pad it onto the canvas
- * top-aligned, then draw the caption bar and each frame's caption while it is on screen.
+ * The video filter chain: fit each picture on the canvas, add the bar under it, and draw each overlay while it is
+ * due. Every part of one replay goes through the same chain, so they can be joined without re-encoding.
  */
-export function filterScript({ canvas, captions, windows, fontfile, secondsPerFrame = 1 }: FilterScriptInput): string {
+export function filterScript({ canvas, overlays, fontfile }: FilterScriptInput): string {
   const { width, height } = canvas;
-  // Frame i arrives at t = i * secondsPerFrame (one source frame per image, repeated later by the output rate);
-  // the half-frame margins keep a timestamp rounding either way from showing two captions or none.
-  const timed = captions
-    ? captions.map((file, i) => ({ file, from: (i - 0.5) * secondsPerFrame, to: (i + 0.5) * secondsPerFrame }))
-    : windows;
-  const total = timed ? height + CAPTION_BAR : height;
+  const total = overlays ? height + CAPTION_BAR : height;
   const chain = [
     `scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos`,
     `pad=${width}:${total}:(ow-iw)/2:0:color=0x202020`,
   ];
-  if (timed) {
+  if (overlays) {
     chain.push(`drawbox=x=0:y=${height}:w=${width}:h=${CAPTION_BAR}:color=0x101418:t=fill`);
-    for (const { file, from, to } of timed) {
-      const font = fontfile ? `fontfile=${escapeFilterValue(fontfile)}:` : '';
-      chain.push(
-        `drawtext=${font}textfile=${escapeFilterValue(file)}:expansion=none:fontcolor=white:fontsize=16:x=12:y=${height}+(${CAPTION_BAR}-text_h)/2:enable='gte(t,${from.toFixed(4)})*lt(t,${to.toFixed(4)})'`,
-      );
+    const font = fontfile ? `fontfile=${escapeFilterValue(fontfile)}:` : '';
+    for (const o of overlays) {
+      let style: string;
+      if (o.kind === 'label') style = `fontcolor=white:fontsize=${BAR_FONT}:x=${TEXT_X}:y=${height + 10}`;
+      else if (o.kind === 'text') style = `fontcolor=0xb8c4d0:fontsize=${BAR_FONT}:x=${TEXT_X}:y=${height + 36}`;
+      else if (o.kind === 'badge') style = `fontcolor=white:fontsize=${BADGE_FONT}:box=1:boxcolor=${BADGE_COLORS[o.badge ?? 'AFTER']}@1:boxborderw=9:x=w-text_w-${TEXT_X + 9}:y=${height}+(${CAPTION_BAR}-text_h)/2`;
+      else style = `fontcolor=${o.line === 0 ? 'white' : '0xb8c4d0'}:fontsize=${CARD_FONT}:x=(w-text_w)/2:y=${Math.round(height / 2 - ((o.lines ?? 1) * CARD_LINE) / 2 + (o.line ?? 0) * CARD_LINE)}`;
+      chain.push(`drawtext=${font}textfile=${escapeFilterValue(o.file)}:expansion=none:${style}:enable='gte(t,${o.from.toFixed(4)})*lt(t,${o.to.toFixed(4)})'`);
     }
   }
-  // No fps filter: a frame size change reinitialises the graph and drops the frame the filter was holding.
-  // The output rate (-r) does the repeating instead.
+  // No fps filter: the output rate (-r) repeats the frames.
   chain.push('format=yuv420p');
   return chain.join(',');
 }
 
-// ---- building ----------------------------------------------------------------------
+// ---- the plan ------------------------------------------------------------------------
 
-export interface ReplayResult {
-  /** Absolute path of the mp4 in the artifact dir. */
-  path: string;
-  frames: number;
-  /** Length of the video. */
-  seconds: number;
-  /** False when ffmpeg could not draw captions. */
-  captions: boolean;
-  /** Motion clips in the video (v0.9); 0 when it is stills only. */
-  clips: number;
-  /** How long ffmpeg ran. */
-  ms: number;
+/** One picture of a stills part: a shot of a screen, or the closing card. */
+interface Still {
+  shot?: Shot;
+  units: number;
+  label: string;
+  text: string;
+  badge?: Badge;
+  card?: string[];
 }
 
-export interface BuildReplayOptions {
-  /** This session's frames, oldest first. */
-  frames: Frame[];
-  /** Absolute path of a frame's PNG. */
-  pngPath: (frame: Frame) => string;
-  /** Absolute path of a frame's motion clip directory, if it has one (v0.9). */
-  clipDir?: (frame: Frame) => string | undefined;
-  config: Pick<Config, 'viewport' | 'replay'>;
-  artifactDir: string;
-  /** Throwaway files (the numbered image links and the captions) go here, in their own directory. */
-  scratchDir: string;
-  shortTree: string;
-  env?: NodeJS.ProcessEnv;
-  /** Finish budget left. The build is skipped when it cannot fit, and ffmpeg is killed when it overruns. */
-  remainingMs: number;
-}
+type Part =
+  | { kind: 'stills'; stills: Still[] }
+  | { kind: 'clip'; dir: string; manifest: ClipManifest; label: string };
 
-export interface BuildReplayOutcome {
-  result?: ReplayResult;
-  /** One-line notes for the proof block: why it was skipped, or what is missing from it. */
-  notes: string[];
-}
-
-/** Rough cost of an encode: a startup plus a little per frame shown. */
-export function estimateMs(frames: number): number {
-  return 600 + frames * 40;
-}
-
-/** Build `replay-<shortTree>.mp4` in the artifact dir. Never throws: every problem is a note. */
-export async function buildReplay(options: BuildReplayOptions): Promise<BuildReplayOutcome> {
-  const notes: string[] = [];
-  try {
-    const env = options.env ?? process.env;
-    const info = await probeFfmpeg(env);
-    if (!info.found) return { notes: [`replay skipped: ${info.reason ?? 'ffmpeg not found'}`] };
-    if (!info.x264) return { notes: ['replay skipped: this ffmpeg has no libx264 encoder'] };
-
-    const { replay, viewport } = options.config;
-    const frames = selectReplayFrames(options.frames, (f) => fs.existsSync(options.pngPath(f)), replay.maxFrames);
-    if (frames.length === 0) return { notes: ['replay skipped: no frames with a screenshot in this session'] };
-
-    const captionsOk = info.drawtext;
-    if (replay.motion && options.clipDir) {
-      const segments = planSegments(frames, clipLoader(options.clipDir), MAX_MOTION_MS);
-      if (segments.some((s) => s.kind === 'clip')) {
-        const motionMs = estimateMotionMs(segments, replay.secondsPerFrame);
-        if (options.remainingMs >= motionMs) {
-          if (!captionsOk) notes.push(`replay built without captions: ${info.reason ?? 'drawtext is unavailable'}`);
-          const outcome = await buildMotion(options, info, segments, frames.length, captionsOk);
-          return { ...outcome, notes: [...notes, ...outcome.notes] };
-        }
-        notes.push(`replay shows stills only: about ${motionMs} ms needed for its motion clips, ${Math.max(0, Math.round(options.remainingMs))} ms of the finish budget left`);
-      }
-    }
-
-    const needMs = estimateMs(frames.length);
-    if (options.remainingMs < needMs) {
-      return { notes: [...notes, `replay skipped: ${Math.max(0, Math.round(options.remainingMs))} ms of the finish budget left, about ${needMs} ms needed for ${frames.length} frame(s)`] };
-    }
-
-    const captions = captionsOk;
-    if (!captions) notes.push(`replay built without captions: ${info.reason ?? 'drawtext is unavailable'}`);
-
-    const work = path.join(options.scratchDir, `replay-${process.pid}-${Date.now().toString(36)}`);
-    fs.mkdirSync(work, { recursive: true });
-    const out = path.join(options.artifactDir, `replay-${options.shortTree}.mp4`);
-    const part = path.join(work, 'out.mp4');
-    try {
-      const pngs = frames.map((f) => options.pngPath(f));
-      const canvas = replayCanvas(pngs.map(pngSize), viewport, replay.maxHeight);
-      const captionFiles = captions
-        ? frames.map((frame, i) => {
-            const file = path.join(work, `caption-${i}.txt`);
-            fs.writeFileSync(file, captionText(frame));
-            return file;
-          })
-        : undefined;
-      // An image sequence at one frame per `secondsPerFrame`: every image gets exactly that long, the last one included
-      // (the concat demuxer drops or stretches the final entry depending on the frame sizes).
-      pngs.forEach((png, i) => {
-        const link = path.join(work, `${String(i).padStart(4, '0')}.png`);
-        try {
-          fs.symlinkSync(png, link);
-        } catch {
-          fs.copyFileSync(png, link);
-        }
-      });
-
-      const totalSeconds = Math.round(frames.length * replay.secondsPerFrame * 1000) / 1000;
-      const started = Date.now();
-      const result = await run(
-        'ffmpeg',
-        [
-          '-hide_banner', '-loglevel', 'error', '-y',
-          '-framerate', `1/${replay.secondsPerFrame}`, '-i', path.join(work, '%04d.png'),
-          // Inline, not a script file: `-filter_script` was removed from recent ffmpeg and `-/filter` is missing from older ones.
-          '-vf', filterScript({ canvas, captions: captionFiles, fontfile: info.fontfile, secondsPerFrame: replay.secondsPerFrame }),
-          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
-          '-pix_fmt', 'yuv420p', '-r', String(REPLAY_FPS), '-t', String(totalSeconds),
-          '-movflags', '+faststart',
-          part,
-        ],
-        { env, timeoutMs: Math.max(500, options.remainingMs - 250) },
-      );
-      const ms = Date.now() - started;
-      if (result.error === 'timeout') {
-        notes.push(`replay skipped: ffmpeg did not finish within the ${Math.round(options.remainingMs)} ms of finish budget left`);
-        return { notes };
-      }
-      if (result.code !== 0 || !fs.existsSync(part)) {
-        const why = result.stderr.trim().split('\n').filter(Boolean).at(-1) ?? result.error ?? `exit ${result.code}`;
-        notes.push(`replay failed: ${why}`);
-        return { notes };
-      }
-      fs.mkdirSync(options.artifactDir, { recursive: true });
-      fs.copyFileSync(part, out);
-      return {
-        result: { path: out, frames: frames.length, seconds: totalSeconds, captions, clips: 0, ms },
-        notes,
-      };
-    } finally {
-      fs.rmSync(work, { recursive: true, force: true });
-    }
-  } catch (err) {
-    notes.push(`replay failed: ${(err as Error).message.split('\n')[0]}`);
-    return { notes };
-  }
-}
-
-// ---- motion clips (v0.9) -------------------------------------------------------------
-
-/** A stretch of the replay: consecutive stills, or one recorded scenario run in place of its stills. */
-export type ReplaySegment =
-  | { kind: 'stills'; frames: Frame[] }
-  | { kind: 'clip'; dir: string; manifest: ClipManifest; frames: Frame[] };
-
-type ClipOf = (frame: Frame) => { dir: string; manifest: ClipManifest } | null;
-
-/** Reads each clip's manifest once. */
-function clipLoader(clipDir: (frame: Frame) => string | undefined): ClipOf {
-  const cache = new Map<string, ClipManifest | null>();
-  return (frame) => {
-    const dir = clipDir(frame);
-    if (!dir) return null;
-    if (!cache.has(dir)) cache.set(dir, readClip(dir));
-    const manifest = cache.get(dir);
-    return manifest ? { dir, manifest } : null;
-  };
-}
-
-/**
- * The replay in order: a recorded run replaces its stills, shown where its first still was; everything else stays a
- * still. The newest clips win when together they would run past `maxMotionMs` (one clip is always allowed); the
- * stills of the older ones show as stills.
- */
-export function planSegments(frames: Frame[], clipOf: ClipOf, maxMotionMs: number): ReplaySegment[] {
-  const clips = new Map<string, { dir: string; manifest: ClipManifest; last: number }>();
-  frames.forEach((frame, i) => {
-    const clip = clipOf(frame);
-    if (clip) clips.set(clip.dir, { ...clip, last: i });
-  });
-  const used = new Set<string>();
+/** The scenarios whose clips play, in order, while they fit `maxMotionMs` together (the first always does). */
+export function pickClips(screens: ReplayScreen[], read: (dir: string) => ClipManifest | null, maxMotionMs: number): Map<string, ClipManifest> {
+  const clips = new Map<string, ClipManifest>();
+  const seen = new Set<string>();
   let budget = maxMotionMs;
-  for (const clip of [...clips.values()].sort((a, b) => b.last - a.last)) {
-    if (used.size > 0 && clip.manifest.duration > budget) continue;
-    used.add(clip.dir);
-    budget -= clip.manifest.duration;
+  for (const { clip } of screens) {
+    if (!clip || seen.has(clip)) continue;
+    seen.add(clip);
+    const manifest = read(clip);
+    if (!manifest || (clips.size > 0 && manifest.duration > budget)) continue;
+    clips.set(clip, manifest);
+    budget -= manifest.duration;
   }
-
-  const segments: ReplaySegment[] = [];
-  const emitted = new Map<string, Extract<ReplaySegment, { kind: 'clip' }>>();
-  for (const frame of frames) {
-    const clip = clipOf(frame);
-    if (clip && used.has(clip.dir)) {
-      const seen = emitted.get(clip.dir);
-      if (seen) {
-        seen.frames.push(frame);
-        continue;
-      }
-      const segment = { kind: 'clip' as const, dir: clip.dir, manifest: clip.manifest, frames: [frame] };
-      emitted.set(clip.dir, segment);
-      segments.push(segment);
-      continue;
-    }
-    const last = segments.at(-1);
-    if (last?.kind === 'stills') last.frames.push(frame);
-    else segments.push({ kind: 'stills', frames: [frame] });
-  }
-  return segments;
+  return clips;
 }
 
-/** Rough cost of a motion replay: a startup per segment plus a little per output frame, and the final join. */
-export function estimateMotionMs(segments: ReplaySegment[], secondsPerFrame: number): number {
-  let outputFrames = 0;
-  for (const segment of segments) {
-    const seconds = segment.kind === 'clip' ? segment.manifest.duration / 1000 : segment.frames.length * secondsPerFrame;
-    outputFrames += Math.round(seconds * MOTION_FPS);
-  }
-  return 400 + segments.length * 350 + outputFrames * 6;
+/** Rough cost of comparing and drawing one screen (ms). */
+const SCREEN_MS = 350;
+
+/** Rough cost of a stills replay: a startup, the screens' pictures, and a little per tick encoded. */
+export function estimateMs(screens: number): number {
+  return 600 + screens * (SCREEN_MS + 60);
 }
 
-/** The caption bar text of a clip caption: the scenario and the step, in characters any font has. */
-export function clipCaptionText(text: string): string {
-  return `sidecar ${text}`.replace(/[^\x20-\x7e]/g, '?');
+/** Rough cost of a replay with clips: the stills, a startup per clip, a little per output frame, and the join. */
+export function estimateMotionMs(screens: number, clips: Iterable<ClipManifest>): number {
+  let ms = estimateMs(screens) + 400;
+  for (const clip of clips) ms += 350 + Math.round((clip.duration * MOTION_FPS) / 1000) * 6;
+  return ms;
 }
 
 /** Caption windows (seconds) from the captions of consecutive ticks at `fps`. */
@@ -499,102 +318,248 @@ export function tickWindows(captions: number[], fps: number): Array<{ caption: n
   return windows.filter((w) => w.caption >= 0);
 }
 
-const ENCODE_ARGS = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-r', String(MOTION_FPS), '-video_track_timescale', String(MOTION_FPS * 512)];
+// ---- building ----------------------------------------------------------------------
 
-/**
- * Encode every segment on the viewport canvas at {@link MOTION_FPS} (stills scaled to fit), then join them without
- * re-encoding. Same canvas, rate and encoder settings for every part is what lets the join copy the streams.
- */
-async function buildMotion(options: BuildReplayOptions, info: FfmpegInfo, segments: ReplaySegment[], frameCount: number, captions: boolean): Promise<BuildReplayOutcome> {
+export interface ReplayResult {
+  /** Absolute path of the mp4 in the artifact dir. */
+  path: string;
+  /** Headlines in the video. */
+  screens: number;
+  /** Of those, the ones whose before and after stills differ. */
+  changed: number;
+  /** Pictures shown (a before/after pair is two, a closer look one more), the closing card not counted. */
+  frames: number;
+  /** Length of the video. */
+  seconds: number;
+  /** False when ffmpeg could not draw text: no bar, no BEFORE/AFTER badges, no closing card. */
+  captions: boolean;
+  /** Motion clips in the video (v0.9); 0 when it is stills only. */
+  clips: number;
+  /** How long the build took. */
+  ms: number;
+}
+
+export interface BuildReplayOptions {
+  /** The headlines, in the order the proof block shows them. */
+  screens: ReplayScreen[];
+  /** Lines of the closing card (what the proof came to); none: no card. */
+  summary?: string[];
+  config: Pick<Config, 'viewport' | 'replay'>;
+  artifactDir: string;
+  /** Throwaway files (the pictures, their links and the texts) go here, in their own directory. */
+  scratchDir: string;
+  shortTree: string;
+  env?: NodeJS.ProcessEnv;
+  /** Finish budget left. The build is skipped when it cannot fit, and ffmpeg is killed when it overruns. */
+  remainingMs: number;
+}
+
+export interface BuildReplayOutcome {
+  result?: ReplayResult;
+  /** One-line notes for the proof block: why it was skipped, or what is missing from it. */
+  notes: string[];
+}
+
+const ENCODE = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p'];
+
+/** Build `replay-<shortTree>.mp4` in the artifact dir. Never throws: every problem is a note. */
+export async function buildReplay(options: BuildReplayOptions): Promise<BuildReplayOutcome> {
   const notes: string[] = [];
-  const env = options.env ?? process.env;
-  const { replay, viewport } = options.config;
-  const canvas: Canvas = { width: even(viewport.width), height: even(viewport.height) };
-  const deadline = Date.now() + options.remainingMs;
-  const left = (): number => deadline - Date.now() - 250;
-
-  const work = path.join(options.scratchDir, `replay-${process.pid}-${Date.now().toString(36)}`);
-  fs.mkdirSync(work, { recursive: true });
-  const out = path.join(options.artifactDir, `replay-${options.shortTree}.mp4`);
   const started = Date.now();
-  let totalSeconds = 0;
+  const deadline = started + options.remainingMs;
+  const left = (): number => deadline - Date.now() - 250;
+  const outOfTime = `replay skipped: ffmpeg did not finish within the ${Math.round(options.remainingMs)} ms of finish budget left`;
   try {
-    const parts: string[] = [];
-    for (const [n, segment] of segments.entries()) {
-      const dir = path.join(work, `seg-${n}`);
-      fs.mkdirSync(dir);
-      const part = path.join(work, `seg-${n}.mp4`);
-      let input: string[];
-      let filter: string;
-      let seconds: number;
-      if (segment.kind === 'stills') {
-        segment.frames.forEach((frame, i) => link(options.pngPath(frame), path.join(dir, `${String(i).padStart(5, '0')}.png`)));
-        const captionFiles = captions
-          ? segment.frames.map((frame, i) => {
-              const file = path.join(dir, `caption-${i}.txt`);
-              fs.writeFileSync(file, captionText(frame));
-              return file;
-            })
-          : undefined;
-        seconds = Math.round(segment.frames.length * replay.secondsPerFrame * 1000) / 1000;
-        input = ['-framerate', `1/${replay.secondsPerFrame}`, '-i', path.join(dir, '%05d.png')];
-        filter = filterScript({ canvas, captions: captionFiles, fontfile: info.fontfile, secondsPerFrame: replay.secondsPerFrame });
-      } else {
-        const ticks = resampleClip(segment.manifest, MOTION_FPS);
-        ticks.forEach((tick, k) => link(path.join(segment.dir, tick.file), path.join(dir, `${String(k).padStart(5, '0')}.jpg`)));
-        const windows = captions
-          ? tickWindows(
-              ticks.map((t) => t.caption),
-              MOTION_FPS,
-            ).map((w, i) => {
-              const file = path.join(dir, `caption-${i}.txt`);
-              fs.writeFileSync(file, clipCaptionText(segment.manifest.captions[w.caption]!.text));
-              return { file, from: w.from, to: w.to };
-            })
-          : undefined;
-        // Without captions there is no bar here either: every part must have the same height.
-        seconds = ticks.length / MOTION_FPS;
-        input = ['-framerate', String(MOTION_FPS), '-i', path.join(dir, '%05d.jpg')];
-        filter = filterScript({ canvas, windows, fontfile: info.fontfile });
-      }
-      if (left() <= 0) return { notes: [...notes, `replay skipped: ffmpeg did not finish within the ${Math.round(options.remainingMs)} ms of finish budget left`] };
-      const result = await run(
-        'ffmpeg',
-        ['-hide_banner', '-loglevel', 'error', '-y', ...input, '-vf', filter, ...ENCODE_ARGS, '-t', String(seconds), part],
-        { env, timeoutMs: Math.max(500, left()) },
-      );
-      const failed = encodeFailure(result, part, options.remainingMs);
-      if (failed) return { notes: [...notes, failed] };
-      parts.push(part);
-      totalSeconds += seconds;
+    const env = options.env ?? process.env;
+    const info = await probeFfmpeg(env);
+    if (!info.found) return { notes: [`replay skipped: ${info.reason ?? 'ffmpeg not found'}`] };
+    if (!info.x264) return { notes: ['replay skipped: this ffmpeg has no libx264 encoder'] };
+
+    const { replay, viewport } = options.config;
+    const screens = options.screens.filter((s) => fs.existsSync(s.after)).slice(0, replay.maxFrames);
+    if (screens.length === 0) return { notes: ['replay skipped: no headline with a screenshot'] };
+    const needMs = estimateMs(screens.length);
+    if (options.remainingMs < needMs) {
+      return { notes: [`replay skipped: ${Math.max(0, Math.round(options.remainingMs))} ms of the finish budget left, about ${needMs} ms needed for ${screens.length} screen(s)`] };
     }
 
-    const list = path.join(work, 'parts.txt');
-    fs.writeFileSync(list, parts.map((p) => `file '${p.replace(/'/g, "'\\''")}'\n`).join(''));
-    const joined = path.join(work, 'out.mp4');
-    const result = await run(
-      'ffmpeg',
-      ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', joined],
-      { env, timeoutMs: Math.max(500, left()) },
-    );
-    const failed = encodeFailure(result, joined, options.remainingMs);
-    if (failed) return { notes: [...notes, failed] };
-    fs.mkdirSync(options.artifactDir, { recursive: true });
-    fs.copyFileSync(joined, out);
-    return {
-      result: {
-        path: out,
-        frames: frameCount,
-        seconds: Math.round(totalSeconds * 1000) / 1000,
-        captions,
-        clips: segments.filter((s) => s.kind === 'clip').length,
-        ms: Date.now() - started,
-      },
-      notes,
-    };
-  } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    let clips = replay.motion ? pickClips(screens, readClip, MAX_MOTION_MS) : new Map<string, ClipManifest>();
+    if (clips.size > 0) {
+      const motionMs = estimateMotionMs(screens.length, clips.values());
+      if (options.remainingMs < motionMs) {
+        notes.push(`replay shows stills only: about ${motionMs} ms needed for its motion clips, ${Math.max(0, Math.round(options.remainingMs))} ms of the finish budget left`);
+        clips = new Map();
+      }
+    }
+    const captions = info.drawtext;
+    if (!captions) notes.push(`replay built without captions: ${info.reason ?? 'drawtext is unavailable'}`);
+
+    const canvas: Size = { width: even(viewport.width), height: even(viewport.height) };
+    const unit = replay.secondsPerFrame / 2;
+    const work = path.join(options.scratchDir, `replay-${process.pid}-${Date.now().toString(36)}`);
+    fs.mkdirSync(work, { recursive: true });
+    const out = path.join(options.artifactDir, `replay-${options.shortTree}.mp4`);
+    try {
+      // What each screen shows.
+      const parts: Part[] = [];
+      const played = new Set<string>();
+      let changed = 0;
+      let frames = 0;
+      const total = screens.length;
+      for (const [i, screen] of screens.entries()) {
+        if (left() <= 0) return { notes: [...notes, outOfTime] };
+        const label = `${i + 1}/${total}  ${plainText(screen.label)}`;
+        const clip = screen.clip ? clips.get(screen.clip) : undefined;
+        if (clip && !played.has(screen.clip!)) {
+          played.add(screen.clip!);
+          parts.push({ kind: 'clip', dir: screen.clip!, manifest: clip, label: `${i + 1}/${total}  sidecar ${plainText(clip.name)}` });
+        }
+        const before = screen.before && fs.existsSync(screen.before) ? screen.before : undefined;
+        const change: Change | null = before ? await compareStills(before, screen.after, canvas).catch((): Change => ({ kind: 'incomparable' })) : null;
+        if (change?.kind === 'changed') changed++;
+        // The clip already ends on this still: it comes again only to be set against its before.
+        if (clip && change?.kind !== 'changed') continue;
+        const shots = screenShots({ ...screen, before }, await imageSize(screen.after), change, canvas);
+        frames += shots.length;
+        let part = parts.at(-1);
+        if (part?.kind !== 'stills') parts.push((part = { kind: 'stills', stills: [] }));
+        for (const shot of shots) part.stills.push({ shot, units: shot.units, label, text: plainText(screen.text ?? ''), badge: shot.badge });
+      }
+      const summary = (options.summary ?? []).map(plainText).filter(Boolean);
+      if (captions && summary.length > 0) {
+        let part = parts.at(-1);
+        if (part?.kind !== 'stills') parts.push((part = { kind: 'stills', stills: [] }));
+        part.stills.push({ units: UNITS_CARD, label: '', text: '', card: summary });
+      }
+
+      // One encode per part, on the same canvas at the same rate, so a replay with clips is joined without re-encoding.
+      const motion = parts.some((p) => p.kind === 'clip');
+      const fps = motion ? MOTION_FPS : REPLAY_FPS;
+      const rate = motion ? ['-r', String(fps), '-video_track_timescale', String(fps * 512)] : ['-r', String(fps), '-movflags', '+faststart'];
+      const files: string[] = [];
+      let seconds = 0;
+      for (const [n, part] of parts.entries()) {
+        const dir = path.join(work, `part-${n}`);
+        fs.mkdirSync(dir);
+        const texts = new TextFiles(dir);
+        const overlays: Overlay[] = [];
+        let input: string[];
+        let length: number;
+        if (part.kind === 'stills') {
+          let tick = 0;
+          await Promise.all(
+            part.stills.map((still, j) => {
+              const file = path.join(dir, `still-${j}.png`);
+              const first = tick;
+              tick += still.units;
+              for (let k = first; k < tick; k++) link(file, path.join(dir, `${String(k).padStart(5, '0')}.png`));
+              // Half a tick early: a timestamp rounding either way must not show two texts or none.
+              const from = (first - 0.5) * unit;
+              const to = (tick - 0.5) * unit;
+              if (still.card) {
+                still.card.forEach((line, l) => overlays.push({ kind: 'card', file: texts.file(fitText(line, canvas.width, CARD_FONT)), from, to, line: l, lines: still.card!.length }));
+                return blank(canvas, file);
+              }
+              const previous = part.stills[j - 1];
+              const bar = previous && previous.label === still.label && previous.text === still.text ? overlays.filter((o) => (o.kind === 'label' || o.kind === 'text') && o.to === from) : [];
+              if (bar.length > 0) for (const o of bar) o.to = to;
+              else {
+                overlays.push({ kind: 'label', file: texts.file(fitText(still.label, canvas.width, BAR_FONT, BADGE_ROOM)), from, to });
+                if (still.text) overlays.push({ kind: 'text', file: texts.file(fitText(still.text, canvas.width, BAR_FONT, BADGE_ROOM)), from, to });
+              }
+              if (still.badge) overlays.push({ kind: 'badge', file: texts.file(still.badge), from, to, badge: still.badge });
+              return renderShot(still.shot!, canvas, file);
+            }),
+          );
+          length = Math.round(tick * unit * 1000) / 1000;
+          input = ['-framerate', `2/${replay.secondsPerFrame}`, '-i', path.join(dir, '%05d.png')];
+        } else {
+          const ticks = resampleClip(part.manifest, MOTION_FPS);
+          ticks.forEach((t, k) => link(path.join(part.dir, t.file), path.join(dir, `${String(k).padStart(5, '0')}.jpg`)));
+          length = ticks.length / MOTION_FPS;
+          overlays.push({ kind: 'label', file: texts.file(fitText(part.label, canvas.width, BAR_FONT)), from: -1, to: length + 1 });
+          for (const w of tickWindows(ticks.map((t) => t.caption), MOTION_FPS)) {
+            overlays.push({ kind: 'text', file: texts.file(fitText(stepText(part.manifest, w.caption), canvas.width, BAR_FONT)), from: w.from, to: w.to });
+          }
+          input = ['-framerate', String(MOTION_FPS), '-i', path.join(dir, '%05d.jpg')];
+        }
+        if (left() <= 0) return { notes: [...notes, outOfTime] };
+        const file = path.join(work, `part-${n}.mp4`);
+        const filter = filterScript({ canvas, overlays: captions ? overlays : undefined, fontfile: info.fontfile });
+        const result = await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...input, '-vf', filter, ...ENCODE, ...rate, '-t', String(length), file], {
+          env,
+          timeoutMs: Math.max(500, left()),
+        });
+        const failed = encodeFailure(result, file, outOfTime);
+        if (failed) return { notes: [...notes, failed] };
+        files.push(file);
+        seconds += length;
+      }
+
+      let video = files[0]!;
+      if (motion) {
+        const list = path.join(work, 'parts.txt');
+        fs.writeFileSync(list, files.map((p) => `file '${p.replace(/'/g, "'\\''")}'\n`).join(''));
+        video = path.join(work, 'out.mp4');
+        const result = await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', video], {
+          env,
+          timeoutMs: Math.max(500, left()),
+        });
+        const failed = encodeFailure(result, video, outOfTime);
+        if (failed) return { notes: [...notes, failed] };
+      }
+      fs.mkdirSync(options.artifactDir, { recursive: true });
+      fs.copyFileSync(video, out);
+      return {
+        result: {
+          path: out,
+          screens: total,
+          changed,
+          frames,
+          seconds: Math.round(seconds * 1000) / 1000,
+          captions,
+          clips: parts.filter((p) => p.kind === 'clip').length,
+          ms: Date.now() - started,
+        },
+        notes,
+      };
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  } catch (err) {
+    notes.push(`replay failed: ${(err as Error).message.split('\n')[0]}`);
+    return { notes };
   }
+}
+
+/** The step a clip caption names, without the scenario (the line above has it). */
+function stepText(manifest: ClipManifest, caption: number): string {
+  const text = manifest.captions[caption]?.text ?? '';
+  const prefix = `${manifest.name} / `;
+  return plainText(text.startsWith(prefix) ? text.slice(prefix.length) : text);
+}
+
+/** Text files for drawtext, one per distinct text. */
+class TextFiles {
+  private readonly files = new Map<string, string>();
+
+  constructor(private readonly dir: string) {}
+
+  file(text: string): string {
+    let file = this.files.get(text);
+    if (!file) {
+      file = path.join(this.dir, `text-${this.files.size}.txt`);
+      fs.writeFileSync(file, text);
+      this.files.set(text, file);
+    }
+    return file;
+  }
+}
+
+async function blank(canvas: Size, file: string): Promise<void> {
+  await sharp({ create: { width: canvas.width, height: canvas.height, channels: 3, background: { r: 0x10, g: 0x14, b: 0x18 } } })
+    .png({ compressionLevel: 1 })
+    .toFile(file);
 }
 
 function link(target: string, at: string): void {
@@ -606,8 +571,8 @@ function link(target: string, at: string): void {
 }
 
 /** The note for an ffmpeg run that did not produce `file`, or null when it did. */
-function encodeFailure(result: RunResult, file: string, budgetMs: number): string | null {
-  if (result.error === 'timeout') return `replay skipped: ffmpeg did not finish within the ${Math.round(budgetMs)} ms of finish budget left`;
+function encodeFailure(result: RunResult, file: string, outOfTime: string): string | null {
+  if (result.error === 'timeout') return outOfTime;
   if (result.code !== 0 || !fs.existsSync(file)) {
     const why = result.stderr.trim().split('\n').filter(Boolean).at(-1) ?? result.error ?? `exit ${result.code}`;
     return `replay failed: ${why}`;

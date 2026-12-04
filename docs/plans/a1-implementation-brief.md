@@ -47,7 +47,8 @@ src/
   rendered.ts       in-page Vue component-tree walker and `__file` normalisation (render check)
   decisions/        A4: OpenRouter Decisions client, image check, prune, claim verdict, captions, budget, sidecar (see "Decisions (v0.6)")
   sidecar.ts        sidecar scenario DSL: parser, file discovery, role/route validation (v0.7)
-  replay.ts         replay video: ffmpeg probe, frame selection, captions, build (v0.7); motion segments and join (v0.9)
+  replay.ts         replay video: ffmpeg probe, the bar and its texts, parts and join (v0.7, v0.9; one scene per headline since v0.14)
+  storyboard.ts     replay scenes (v0.14): where two stills differ, the window and shots of a screen, rendering a shot
   motion.ts         motion clips: drawn cursor, glide and typing pacing, screencast recorder, clip resampling (v0.9)
   trigger/
     vite-hmr.ts     freshness barrier: HMR websocket client
@@ -263,6 +264,8 @@ Headline PNGs are copied as `sidecar-<scenario>-<still>-<shortTree>.png`. The re
 
 ### Replay video (v0.7)
 
+_Superseded in v0.14 for what the video shows (frames, canvas, captions, result): see "Replay scenes (v0.14)". The probe, budget, notes and encode settings below still hold._
+
 `src/replay.ts`, called by `finish` after the render check, only when there are expected routes or stills, no failures, the finish is not truncated and `replay.enabled`. Never a failure: every problem is a note.
 
 - **ffmpeg probe** (`probeFfmpeg(env)`, cached per `env.PATH`): `ffmpeg -version` (ENOENT -> `ffmpeg not found`), `-encoders` (needs `libx264`), `-filters` (`drawtext`), then a one-frame `drawtext` run (default font, then common font files) to prove captions work. `finish` runs ffmpeg through `FinishOptions.env` (PATH), so tests can hide it.
@@ -275,6 +278,22 @@ Headline PNGs are copied as `sidecar-<scenario>-<still>-<shortTree>.png`. The re
 - **Result:** `FinishResult.replay?: { path, frames, seconds, captions, ms }`; the proof block has `[Replay](<absolute path, spaces and parentheses percent-encoded>) · <frames> frame(s), <seconds> s` after the stills.
 - **Motion (v0.9):** see Motion clips. Motion segments only when `replay.motion`, `finish` passes `clipDir` and a selected frame has a readable clip; otherwise everything above holds unchanged.
 - **doctor:** `sidecars` (tier `none` | `files` | `invalid`; `N scenario(s) found, M still(s), 0 parse errors`, or the first five `<file>:<line>: <message>`; `invalid` is status `missing`, never required) and `replay` (tier `ffmpeg` | `no-captions` | `no-x264` | `none` | `off`; detail `ffmpeg <version>, drawtext available`; warn when anything is missing; never required) after `renderCheck`. `Probes.ffmpeg(env)` is the new probe. `normalize` also replaces `ffmpeg <version>`.
+
+
+### Replay scenes (v0.14)
+
+`src/storyboard.ts` (images and geometry, sharp) and `src/replay.ts` (texts, ffmpeg). `finish` passes the headlines, not the session's frames: for each headline with a clean frame and a copied still, `{ label, text, after, before?, clip? }`, where `label` is the proof block's label, `text` the screen's claim line (`expectationFor`) else its caption, `after` and `before` the artifact PNGs (`before` only when the before frame is `clean`), `clip` the frame's clip directory. Order: the proof block's. `replay.maxFrames` keeps the first N.
+
+- **Comparing** (`compareStills`): both stills at `width / 4` (`CELL`), RGB, linear kernel; a cell differs when a channel is more than 20 apart; rows only one still has are marked apart. Different widths: `incomparable`. `changeBox`: the box around every differing cell when at most one window tall, else the band of rows (gaps of at most 12 cells joined) with the most differing cells; fewer than 2 differing cells and no length difference: `same`; the rows only one still has are the box only when nothing else differs. The box is scaled back, grown by 14 px (`MARGIN`) and kept inside the after still.
+- **Window** (`shotWindow`): the still's full width by the canvas's height (`canvas.height * still.width / canvas.width`), centred on the box, kept inside the still; a box taller than the window starts it; no box: the top. At 2x half of each, centred on the box both ways.
+- **Shots** (`screenShots`), in units of `secondsPerFrame / 2`: changed: `BEFORE` (2) and `AFTER` (3) on the same window, plus `AFTER 2x` (2) when the box is at most 40% of the window each way; the box is the outline unless it covers more than 60% of the window. `same`: one `NO VISIBLE CHANGE` shot (3) of the top. No before, or `incomparable`: one `NEW` or `AFTER` shot (3) of the top.
+- **Rendering** (`renderShot`): the window extracted, scaled to the canvas width (lanczos down, cubic up), padded right and bottom with `0x202020` where the still ends (a window wholly past the still is a blank canvas), then the outline as an SVG without text (the rest dimmed 16%, a 3 px `#ffb020` ring on a 7 px dark one), written as PNG (`compressionLevel: 1`) into the work dir.
+- **Canvas:** the viewport, both sides rounded down to even, plus `CAPTION_BAR` (64 px) when `drawtext` works. `replay.maxHeight` is parsed and unused.
+- **Parts:** consecutive shots are one stills part (`-framerate 2/<secondsPerFrame>`, each shot linked once per unit); a clip is its own part, before the shots of the first screen that carries it (`pickClips`: one per clip directory, in order, while they fit `MAX_MOTION_MS`; the first always). A screen whose clip plays gets shots only when its stills differ. Without clips: one encode at 10 fps with `+faststart`. With clips: every part at 25 fps with `-video_track_timescale 12800`, then the concat demuxer with `-c copy -movflags +faststart`.
+- **Texts** (`Overlay`, one `drawtext` each from a text file, `expansion=none`, enabled for its window with half-unit margins): `label` (`<n>/<total>  <label>`, white 18 px, bar line 1), `text` (bar line 2, `0xb8c4d0`), `badge` (20 px on a box in the badge's colour, right end of the bar), `card` lines (28 px, centred on a blank last shot of 3 units: `Visual proof: N screens at tree <short>` and, with impact routes, `M other routes smoke-checked: K clean[, J not clean or not captured]`). A clip part: `label` is `<n>/<total>  sidecar <name>`, `text` the step being run. `plainText` makes every text one ASCII line; `fitText` cuts it to the width (0.58 em a character; 250 px kept for the badge).
+- **Budget:** skipped up front when `remaining < 600 + 410 * screens` ms; with clips `+ 400 + sum(350 + 6 * clip frames at 25 fps)`, else stills only with the `replay shows stills only: ...` note. The deadline is checked before each screen and each encode.
+- **Notes:** as v0.7, with `replay skipped: no headline with a screenshot` and `... needed for N screen(s)`.
+- **Result:** `FinishResult.replay?: { path, screens, changed, frames, seconds, captions, clips, ms }`; the proof block line is `[Replay](<path>) · <screens> screen(s), <seconds> s[, <clips> motion clip(s)]`.
 
 ### Motion clips (v0.9)
 

@@ -6,7 +6,7 @@ import { Browser } from '../../src/browser.js';
 import { CURSOR_ID, readClip } from '../../src/motion.js';
 import { parseSidecar, sidecarRoute } from '../../src/sidecar.js';
 import { decodePng } from './png.js';
-import { probeFfmpeg, run } from '../../src/replay.js';
+import { CAPTION_BAR, probeFfmpeg, run } from '../../src/replay.js';
 import type { FrameEvent } from '../../src/watch.js';
 import { createHarness, type Harness } from './harness.js';
 
@@ -85,7 +85,7 @@ describe.runIf(canEncode)('motion replay', () => {
     const info = await probe(mp4);
     expect(info.fps).toBe('25/1');
     expect(info.width).toBe(h.config.viewport.width);
-    expect(info.height).toBe(h.config.viewport.height + (ffmpeg.drawtext ? 36 : 0));
+    expect(info.height).toBe(h.config.viewport.height + (ffmpeg.drawtext ? CAPTION_BAR : 0));
     expect(Math.abs(info.duration - result.replay!.seconds)).toBeLessThanOrEqual(0.2);
     console.log(`motion replay: ${result.replay!.seconds} s, ${result.replay!.clips} clip(s), built in ${result.replay!.ms} ms`);
     const block = fs.readFileSync(result.proofBlockPath, 'utf8');
