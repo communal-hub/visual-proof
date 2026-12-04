@@ -7,7 +7,7 @@ import { classifier } from './globs.js';
 import { ensureDirs, resolveDirs, statusFiles, type Dirs } from './paths.js';
 import { buildImportGraph, type ImportGraph } from './resolve/import-graph.js';
 import { Carrier } from './carry.js';
-import { buildReplay, type ReplayResult } from './replay.js';
+import { buildReplay, type ReplayResult, type ReplayScreen } from './replay.js';
 import { concretePath, resolveRoutes } from './resolve/routes.js';
 import {
   FAILED_STILL,
@@ -611,7 +611,7 @@ async function gather(
   noteProvenance(state, list);
   checkRendered(config, state, [...list, ...impactList], cleanFrames);
   if (!state.closed && !state.truncated) await decide(config, dirs, state, runtime, graph, timeline, headlines);
-  if (!state.closed && state.failures.length === 0 && list.length > 0) await addReplay(config, dirs, opts, state, timeline, status?.sessionId, shortTree, clock.deadline, now);
+  if (!state.closed && state.failures.length === 0 && list.length > 0) await addReplay(config, dirs, opts, state, timeline, headlines, shortTree, clock.deadline, now);
 }
 
 // ---- focus and before/after (v0.11) ---------------------------------------------
@@ -789,26 +789,36 @@ function frameNumber(id: string | undefined): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** The replay video of this session's frames, when ffmpeg is on PATH and the budget allows. Only ever adds notes. */
+/** The replay video of the headlines, when ffmpeg is on PATH and the budget allows. Only ever adds notes. */
 async function addReplay(
   config: Config,
   dirs: Dirs,
   opts: FinishOptions,
   state: State,
   timeline: Timeline,
-  sessionId: unknown,
+  headlines: Map<RouteProof, Frame>,
   shortTree: string,
   deadline: number,
   now: () => number,
 ): Promise<void> {
   if (!config.replay.enabled) return;
-  const session = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
-  // The replay shows the headlines: impact routes are smoke-checked, not part of the story.
-  const impactKeys = new Set(state.routes.filter((r) => r.role === 'impact').flatMap((r) => [r.route, r.routeKey]));
+  const expected = parseExpectations(state.claimText);
+  // The replay tells the change: the headlines as the proof block has them. Impact routes are smoke-checked, not shown.
+  const screens: ReplayScreen[] = [];
+  for (const [route, frame] of headlines) {
+    if (!route.artifact) continue;
+    screens.push({
+      label: stillLabel(route),
+      text: expectationFor(route, expected) ?? route.caption,
+      after: route.artifact,
+      // A before frame that is not clean shows an error page, not the screen as it was.
+      before: route.before?.status === 'clean' ? route.before.artifact : undefined,
+      clip: timeline.clipPath(frame),
+    });
+  }
   const outcome = await buildReplay({
-    frames: timeline.list({ sessionId: session }).filter((f) => !impactKeys.has(f.route) && !impactKeys.has(f.routeKey)),
-    pngPath: (frame) => timeline.pngPath(frame),
-    clipDir: (frame) => timeline.clipPath(frame),
+    screens,
+    summary: replaySummary(state, screens.length),
     config,
     artifactDir: dirs.artifactDir,
     scratchDir: dirs.scratchDir,
@@ -819,6 +829,17 @@ async function addReplay(
   if (state.closed) return;
   state.notes.push(...outcome.notes);
   if (outcome.result) state.replay = outcome.result;
+}
+
+/** The replay's closing card: how many screens it showed, and what the smoke check of the other routes came to. */
+function replaySummary(state: State, screens: number): string[] {
+  const lines = [`Visual proof: ${plural(screens, 'screen')} at tree ${state.tree ? state.tree.slice(0, SHORT_TREE) : 'none'}`];
+  const impact = state.impact;
+  if (impact) {
+    const rest = impact.total - impact.clean;
+    lines.push(`${plural(impact.total, 'other route')} smoke-checked: ${impact.clean} clean${rest > 0 ? `, ${rest} not clean or not captured` : ''}`);
+  }
+  return lines;
 }
 
 /** Only Vue single-file components carry the `__file` the render check reads. */
@@ -1156,7 +1177,7 @@ function renderProofBlock(state: State): string {
   if (state.replay) {
     // A plain markdown link to an absolute path, like the stills, so the PR tool can rewrite it.
     const motion = state.replay.clips > 0 ? `, ${state.replay.clips} motion clip(s)` : '';
-    lines.push('', `[Replay](${linkTarget(state.replay.path)}) · ${state.replay.frames} frame(s), ${state.replay.seconds} s${motion}`);
+    lines.push('', `[Replay](${linkTarget(state.replay.path)}) · ${state.replay.screens} screen(s), ${state.replay.seconds} s${motion}`);
   }
 
   if (state.notes.length > 0) {

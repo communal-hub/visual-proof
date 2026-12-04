@@ -5,7 +5,7 @@ warm, re-captures the affected screens of a Vite dev app every time you save, an
 `finish` turns the result into a proof block (headline stills plus a markdown summary)
 for HEAD. It fails loudly when a changed screen has no clean frame at HEAD.
 
-Status: A1 (capture core), the v0.3 capture-quality work, the v0.4 robustness and latency work (list-endpoint params, flake controls, tunable settle) the v0.6 model decisions (A4: image check, route pruning, claim verdict, captions, via OpenRouter) the v0.7 interaction work (sidecar scenarios, replay video) the v0.8 dynamic route params (session params, link discovery) the v0.9 motion replay (sidecar scenarios recorded as they run) the v0.11 focus and before/after work (claim-driven headlines, impact smoke, merge-base stills, one model for every decision) the v0.12 run-friction fixes (an impact cap before the claim exists, claim screens captured when the claim is written, frames kept through unrelated mid-capture changes, a quiet `finish --hook` while capture runs) and the v0.13 claim-first work (claim screens captured and reported before impact routes, `ready --claim`, a separate `finishWaitMs`, saves that change nothing ignored, `backendScope`, `sidecar try`, `before --claim`, `classify`, impact routes captured side by side). Vite apps only; Chromium only.
+Status: A1 (capture core), the v0.3 capture-quality work, the v0.4 robustness and latency work (list-endpoint params, flake controls, tunable settle) the v0.6 model decisions (A4: image check, route pruning, claim verdict, captions, via OpenRouter) the v0.7 interaction work (sidecar scenarios, replay video) the v0.8 dynamic route params (session params, link discovery) the v0.9 motion replay (sidecar scenarios recorded as they run) the v0.11 focus and before/after work (claim-driven headlines, impact smoke, merge-base stills, one model for every decision) the v0.12 run-friction fixes (an impact cap before the claim exists, claim screens captured when the claim is written, frames kept through unrelated mid-capture changes, a quiet `finish --hook` while capture runs) and the v0.13 claim-first work (claim screens captured and reported before impact routes, `ready --claim`, a separate `finishWaitMs`, saves that change nothing ignored, `backendScope`, `sidecar try`, `before --claim`, `classify`, impact routes captured side by side) and the v0.14 replay (one scene per headline: before, then after, on the part of the page that changed). Vite apps only; Chromium only.
 
 ## Install
 
@@ -61,7 +61,7 @@ Only `appUrl` is required.
 | `paramDiscovery` | `"links"` | `links` or `off`: last tier for a route with params nothing else fills; take an id from a link on its parent page; see "Dynamic route params" |
 | `sidecars` | `[".visual-proof/sidecars/*.vp"]` | globs (relative to the config dir) of sidecar scenario files; see "Sidecar scenarios" |
 | `roles` | `{}` | role name to login email, for `login <role>` in a sidecar (`login default` is `login.email`) |
-| `replay` | `{ "enabled": true, "maxFrames": 60, "secondsPerFrame": 1.2, "maxHeight": 1600, "motion": true }` | the replay video `finish` builds when ffmpeg is on PATH; `motion` records sidecar scenarios as clips for it; see "Replay video" |
+| `replay` | `{ "enabled": true, "maxFrames": 60, "secondsPerFrame": 1.2, "motion": true }` | the replay video `finish` builds when ffmpeg is on PATH: at most `maxFrames` headlines, paced by `secondsPerFrame`; `motion` records sidecar scenarios as clips for it; see "Replay video" |
 | `screenGlobs` | `src/**/*.vue` | files whose changes trigger a capture |
 | `ignoreScreenGlobs` | `[]` | files that match `screenGlobs` but are not screens |
 | `backendGlobs` | `[]` | backend files; a change re-captures routes already captured this session (as does a screen file with no route); see `backendScope` |
@@ -358,22 +358,47 @@ the token and the freshness marker; keep the scenarios: `.visual-proof/*` then `
 
 ## Replay video
 
-At `finish`, when `ffmpeg` is on PATH, the session's frames (this daemon session, in the order captured, the
-latest `replay.maxFrames`, default 60) are put into `replay-<shortTree>.mp4` in the artifact dir, each shown for
-`replay.secondsPerFrame` (default 1.2 s). Every frame is scaled to fit and padded onto one canvas: the viewport
-width by the tallest frame, capped at `replay.maxHeight` (default 1600). A caption bar drawn by ffmpeg
-(`drawtext`) names the route or `sidecar <scenario> / <still>`, the source file and the capture time (HH:MM:SS,
-UTC), and flags a frame that is not clean. H.264, `yuv420p`, `faststart`, 10 fps, so it plays inline in a PR.
+At `finish`, when `ffmpeg` is on PATH, the headlines are put into `replay-<shortTree>.mp4` in the artifact dir: one
+scene per headline, in the order of the proof block (the first `replay.maxFrames`, default 60). The video is about
+the change, not the session: a screen shows once, as it is at HEAD, however often the watcher captured it (v0.14;
+until then the replay was every frame of the session in the order captured).
 
-The proof block links it with a plain markdown link to the absolute path, like the stills:
-`[Replay](/opt/cursor/artifacts/replay-1a2b3c4d.mp4) · 12 frame(s), 14.4 s`.
+**A scene.** What a screen shows depends on its merge-base still (see "Before / after"):
+
+| The screen has | The scene |
+| --- | --- |
+| a before still that differs | `BEFORE` for `replay.secondsPerFrame` (default 1.2 s), then `AFTER` for one and a half times that, both on the same part of the page; a small change gets `AFTER 2x`, a closer look, for another `secondsPerFrame` |
+| a before still with no pixel changed | one shot of the top of the page, marked `NO VISIBLE CHANGE` |
+| no before still (a new screen, `before` not run, or a before frame that is not clean) | one shot of the top of the page, marked `NEW` |
+| a recorded sidecar run | its motion clip (below); a still of it that differs from its before still comes again after the clip, as a pair |
+
+**The part that changed.** The two stills are laid over each other and compared at a quarter of their size (a
+one-pixel rendering wobble averages out). The picture is the page at full size, the width of the viewport and its
+height around the change: nothing is scaled down to fit, so a change far down a long page is as readable as one at
+the top. The change is ringed and the rest dimmed a little, in the before shot too, so the eye is in the right place
+when the picture flips. A change that pushes the rest of the page down marks everything below it; then the picture
+starts where the change starts and nothing is ringed. Rows only one still has (the page got longer or shorter) count
+as the change only when nothing else differs.
+
+**The bar.** Under the picture, drawn by ffmpeg (`drawtext`): which screen this is and its place (`2/5
+/facilities/3` or `2/5  sidecar booking / open`), under it what the change should show there (the screen's line in
+the claim, else its caption), and at the right end the badge. The video ends on a card with the number of screens
+and what the impact smoke check came to. Text is ASCII (typographic quotes and dashes are replaced) and cut to the
+width.
+
+H.264, `yuv420p`, `faststart`, the viewport's size plus the 64 px bar, 10 fps (25 with motion clips), so it plays
+inline in a PR. The proof block links it with a plain markdown link to the absolute path, like the stills:
+`[Replay](/opt/cursor/artifacts/replay-1a2b3c4d.mp4) · 3 screen(s), 9 s`. `finish --json` has it as `replay`:
+`screens`, `changed` (screens whose stills differ), `frames` (shots), `seconds`, `clips`, `captions`, `ms`.
 
 It only ever adds a note, never a failure: `replay skipped: ffmpeg not found`; `replay built without captions:
-...` when ffmpeg has no `drawtext` filter or no font (Homebrew's default `ffmpeg` has none; `ffmpeg-full` does);
-`replay skipped: ...` when there is no libx264, no frame, or the build does not fit in what is left of
-`finishBudgetMs` (ffmpeg is killed when it overruns); `replay failed: <ffmpeg's last line>`. It is built only
-when the proof has no failures. `replay.enabled: false` turns it off. `doctor` has a `sidecars` row (scenarios
-found, parse errors) and a `replay` row (ffmpeg found, version, drawtext).
+...` when ffmpeg has no `drawtext` filter or no font (Homebrew's default `ffmpeg` has none; `ffmpeg-full` does):
+the video then has no bar, no badges and no closing card, only the pictures and the ring; `replay skipped: ...`
+when there is no libx264, no headline with a still, or the build does not fit in what is left of `finishBudgetMs`
+(ffmpeg is killed when it overruns); `replay failed: <ffmpeg's last line>`. It is built only when the proof has no
+failures. `replay.enabled: false` turns it off. `replay.maxHeight` is no longer used (the canvas is the viewport)
+and is ignored. `doctor` has a `sidecars` row (scenarios found, parse errors) and a `replay` row (ffmpeg found,
+version, drawtext).
 
 ### Motion clips (v0.9)
 
@@ -396,14 +421,16 @@ and how a `fill` gets its value: the field is focused and typed into, and when t
 Playwright's click, after the glide.
 
 Clips live in the scratch dir (`clips/<id>/`: the JPEGs and a `manifest.json`), are pointed to by the stills of
-the run (`clip` on the frame), and go when the last frame using them is evicted. At `finish` each clip and each
-run of stills is encoded at 25 fps on a viewport-sized canvas (tall stills are scaled to fit), captioned with the
-step being run (`sidecar <scenario> / <step>`) when `drawtext` works, and the parts are joined without
-re-encoding. A run's clip is shown where its first still was; when clips would add up to more than 120 s the
-newest win and older runs show as stills. The proof block line says how many: `· 14 frame(s), 21.3 s, 2 motion
-clip(s)`. When the motion encode would not fit the finish budget the replay is built from stills, with the note
-`replay shows stills only: ...`. Without an ffmpeg that has libx264 the watcher does not record at all (it logs
-`motion clips off: ...`). `replay.motion: false` brings back the stills-only replay and the unpaced runs.
+the run (`clip` on the frame), and go when the last frame using them is evicted. At `finish` the clip of each
+headline scenario's run at HEAD and each run of shots is encoded at 25 fps on the same canvas, and the parts are
+joined without re-encoding. The clip's bar names the scenario and the step being run (`2/5  sidecar booking`, then
+`click [data-test=next]`). The clip stands for the scenario's stills: it ends on them, so they are not shown again,
+except one that differs from its before still, which follows as a before/after pair. When clips would add up to
+more than 120 s the first ones play and later scenarios show as their stills. The proof block line says how many:
+`· 4 screen(s), 21.3 s, 2 motion clip(s)`. When the motion encode would not fit the finish budget the replay is
+built from stills, with the note `replay shows stills only: ...`. Without an ffmpeg that has libx264 the watcher
+does not record at all (it logs `motion clips off: ...`). `replay.motion: false` brings back the stills-only replay
+and the unpaced runs.
 
 ## Rendered-component check
 

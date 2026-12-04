@@ -2,124 +2,73 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  CAPTION_BAR,
+  MAX_MOTION_MS,
   buildReplay,
-  captionText,
-  clockTime,
+  escapeFilterValue,
+  estimateMotionMs,
   estimateMs,
   filterScript,
-  estimateMotionMs,
-  MAX_MOTION_MS,
-  planSegments,
-  pngSize,
-  replayCanvas,
+  fitText,
+  pickClips,
+  plainText,
   resetFfmpegProbes,
-  selectReplayFrames,
   tickWindows,
+  type ReplayScreen,
 } from '../../src/replay.js';
 import { CLIP_MANIFEST, type ClipManifest } from '../../src/motion.js';
-import type { Frame } from '../../src/timeline.js';
-import { tmpDir } from './helpers.js';
+import { UNITS_AFTER, UNITS_BEFORE, UNITS_ZOOM } from '../../src/storyboard.js';
+import { png, tmpDir } from './helpers.js';
 
-const frame = (n: number, extra: Partial<Frame> = {}): Frame => ({
-  id: `f-${String(n).padStart(6, '0')}`,
-  sessionId: 's',
-  route: '/r',
-  routeKey: '/r',
-  at: new Date(Date.UTC(2026, 9, 8, 12, 3, 40 + n)).toISOString(),
-  treeHash: 't',
-  trigger: 'screen',
-  status: 'clean',
-  reasons: [],
-  png: `frames/f-${n}.png`,
-  ...extra,
-});
+describe('text', () => {
+  it('plainText: one line a bitmap font can draw', () => {
+    expect(plainText('Shows  the\n\u201cWaitlist\u201d badge \u2013 it\u2019s new\u2026')).toBe('Shows the "Waitlist" badge - it\'s new...');
+    expect(plainText('/caf\u00e9 \u2192 x')).toBe('/caf? -> x');
+  });
 
-/** A PNG header with the given size (enough for pngSize; not a decodable image). */
-function pngHeader(width: number, height: number): Buffer {
-  const b = Buffer.alloc(33);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
-  b.writeUInt32BE(13, 8);
-  b.write('IHDR', 12, 'ascii');
-  b.writeUInt32BE(width, 16);
-  b.writeUInt32BE(height, 20);
-  return b;
-}
+  it('fitText cuts what cannot fit the width', () => {
+    expect(fitText('short', 1280, 18)).toBe('short');
+    const cut = fitText('x'.repeat(400), 1280, 18);
+    expect(cut.length).toBe(Math.floor((1280 - 28) / (18 * 0.58)));
+    expect(cut.endsWith('...')).toBe(true);
+    expect(fitText('x'.repeat(400), 1280, 18, 250).length).toBeLessThan(cut.length);
+  });
 
-describe('selectReplayFrames', () => {
-  it('keeps the latest N frames that have a PNG, oldest first', () => {
-    const frames = [1, 2, 3, 4, 5, 6].map((n) => frame(n));
-    const picked = selectReplayFrames(frames, (f) => f.id !== 'f-000005', 3);
-    expect(picked.map((f) => f.id)).toEqual(['f-000003', 'f-000004', 'f-000006']);
-    expect(selectReplayFrames(frames, () => true, 100)).toHaveLength(6);
-    expect(selectReplayFrames([], () => true, 3)).toEqual([]);
+  it('escapes filter values', () => {
+    expect(escapeFilterValue("/a:b\\c'd")).toBe("/a\\:b\\\\c\\'d");
   });
 });
 
-describe('captions', () => {
-  it('clockTime is HH:MM:SS in UTC', () => {
-    expect(clockTime('2026-10-08T12:03:41.500Z')).toBe('12:03:41');
-    expect(clockTime('nonsense')).toBe('--:--:--');
+describe('filter chain', () => {
+  const canvas = { width: 1280, height: 800 };
+
+  it('without overlays: fit, pad to the canvas, yuv420p, no bar and no fps filter', () => {
+    expect(filterScript({ canvas })).toBe('scale=1280:800:force_original_aspect_ratio=decrease:flags=lanczos,pad=1280:800:(ow-iw)/2:0:color=0x202020,format=yuv420p');
   });
 
-  it('a route frame: route, source file, time; a non-clean status is flagged', () => {
-    expect(captionText(frame(1, { route: '/manage/invoices/1', sourceFile: 'src/pages/InvoiceDetail.vue' }))).toBe(
-      '/manage/invoices/1   |   src/pages/InvoiceDetail.vue   |   12:03:41',
-    );
-    expect(captionText(frame(2, { status: 'error' }))).toBe('/r [error]   |   12:03:42');
-  });
-
-  it('a sidecar frame names the scenario and the still', () => {
-    const text = captionText(frame(3, { route: 'sidecar:.visual-proof/sidecars/refund.vp#refund-modal', sourceFile: '.visual-proof/sidecars/refund.vp' }));
-    expect(text).toBe('sidecar refund / refund-modal   |   .visual-proof/sidecars/refund.vp   |   12:03:43');
-  });
-
-  it('replaces characters a caption font may lack', () => {
-    expect(captionText(frame(1, { route: '/café\n' }))).toBe('/caf??   |   12:03:41');
-  });
-});
-
-describe('canvas and filter chain', () => {
-  it('reads PNG sizes from the header', () => {
-    const dir = tmpDir('vp-png-');
-    fs.writeFileSync(path.join(dir, 'a.png'), pngHeader(1280, 2345));
-    fs.writeFileSync(path.join(dir, 'b.png'), 'not a png at all, but long enough to read 24 bytes');
-    expect(pngSize(path.join(dir, 'a.png'))).toEqual({ width: 1280, height: 2345 });
-    expect(pngSize(path.join(dir, 'b.png'))).toBeNull();
-    expect(pngSize(path.join(dir, 'missing.png'))).toBeNull();
-  });
-
-  it('width = viewport width, height = tallest frame capped at maxHeight, both even', () => {
-    const viewport = { width: 1281, height: 800 };
-    expect(replayCanvas([{ width: 1281, height: 2100 }], viewport, 1600)).toEqual({ width: 1280, height: 1600 });
-    expect(replayCanvas([{ width: 1281, height: 1001 }, null], viewport, 1600)).toEqual({ width: 1280, height: 1000 });
-    expect(replayCanvas([], viewport, 1600)).toEqual({ width: 1280, height: 800 });
-    expect(replayCanvas([{ width: 1280, height: 5000 }], viewport, 99)).toEqual({ width: 1280, height: 98 });
-  });
-
-  it('scales to fit, pads onto the canvas, and ends in yuv420p, with no fps filter', () => {
-    const script = filterScript({ canvas: { width: 1280, height: 1600 } });
-    expect(script).toBe(
-      'scale=1280:1600:force_original_aspect_ratio=decrease:flags=lanczos,pad=1280:1600:(ow-iw)/2:0:color=0x202020,format=yuv420p',
-    );
-    expect(script).not.toContain('fps=');
-    expect(script).not.toContain('drawtext');
-  });
-
-  it('with captions: a bar under the canvas and one drawtext per frame, each live for its own half-frame window', () => {
+  it('with overlays: a bar under the picture, each text live for its own window', () => {
     const script = filterScript({
-      canvas: { width: 1280, height: 800 },
-      captions: ['/tmp/w/caption-0.txt', '/tmp/w/caption-1.txt'],
-      secondsPerFrame: 1.2,
+      canvas,
       fontfile: '/fonts/a:b.ttf',
+      overlays: [
+        { kind: 'label', file: '/w/l.txt', from: -0.3, to: 2.7 },
+        { kind: 'text', file: '/w/t.txt', from: -0.3, to: 2.7 },
+        { kind: 'badge', file: '/w/b.txt', from: -0.3, to: 0.9, badge: 'BEFORE' },
+        { kind: 'badge', file: '/w/a.txt', from: 0.9, to: 2.7, badge: 'AFTER' },
+        { kind: 'card', file: '/w/c.txt', from: 2.7, to: 4.5, line: 0, lines: 2 },
+      ],
     });
-    expect(script).toContain('pad=1280:836:');
-    expect(script).toContain('drawbox=x=0:y=800:w=1280:h=36');
-    expect(script.match(/drawtext=/g)).toHaveLength(2);
-    expect(script).toContain('textfile=/tmp/w/caption-0.txt');
-    expect(script).toContain("enable='gte(t,-0.6000)*lt(t,0.6000)'");
-    expect(script).toContain("enable='gte(t,0.6000)*lt(t,1.8000)'");
+    expect(script).toContain(`pad=1280:${800 + CAPTION_BAR}:`);
+    expect(script).toContain(`drawbox=x=0:y=800:w=1280:h=${CAPTION_BAR}`);
+    expect(script.match(/drawtext=/g)).toHaveLength(5);
+    expect(script).toContain("textfile=/w/l.txt:expansion=none:fontcolor=white:fontsize=18:x=14:y=810:enable='gte(t,-0.3000)*lt(t,2.7000)'");
+    expect(script).toContain("textfile=/w/t.txt:expansion=none:fontcolor=0xb8c4d0:fontsize=18:x=14:y=836:enable=");
+    // The badge sits in the bar, never on the page.
+    expect(script).toMatch(/textfile=\/w\/b\.txt:expansion=none:fontcolor=white:fontsize=20:box=1:boxcolor=0x4b5563@1:boxborderw=9:x=w-text_w-23:y=800\+\(64-text_h\)\/2:enable='gte\(t,-0\.3000\)\*lt\(t,0\.9000\)'/);
+    expect(script).toContain('boxcolor=0x15803d@1');
+    expect(script).toContain('textfile=/w/c.txt:expansion=none:fontcolor=white:fontsize=28:x=(w-text_w)/2:y=354:');
     expect(script).toContain('fontfile=/fonts/a\\:b.ttf');
-    expect(script).toContain('expansion=none');
+    expect(script.endsWith(',format=yuv420p')).toBe(true);
   });
 });
 
@@ -148,6 +97,7 @@ let scratchDir: string;
 let pngs: string;
 let binDir: string;
 let argsFile: string;
+let logFile: string;
 
 beforeEach(() => {
   resetFfmpegProbes();
@@ -157,111 +107,147 @@ beforeEach(() => {
   pngs = path.join(dir, 'pngs');
   binDir = path.join(dir, 'bin');
   argsFile = path.join(dir, 'args.txt');
+  logFile = path.join(dir, 'log.txt');
   for (const d of [artifactDir, scratchDir, pngs, binDir]) fs.mkdirSync(d);
   fs.writeFileSync(path.join(binDir, 'ffmpeg'), FAKE, { mode: 0o755 });
 });
 
-const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({ PATH: `${binDir}:/bin:/usr/bin`, FAKE_ARGS: argsFile, ...extra });
+const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({ PATH: `${binDir}:/bin:/usr/bin`, FAKE_ARGS: argsFile, FAKE_LOG: logFile, ...extra });
+const calls = (): string[] => fs.readFileSync(logFile, 'utf8').trim().split('\n');
+const config = (replay: Partial<{ maxFrames: number; secondsPerFrame: number; motion: boolean }> = {}) => ({
+  viewport: { width: 1280, height: 800 },
+  replay: { enabled: true, maxFrames: 60, secondsPerFrame: 1.2, maxHeight: 1600, motion: true, ...replay },
+});
 
-function frames(n: number): Frame[] {
-  return Array.from({ length: n }, (_, i) => {
-    const f = frame(i + 1);
-    fs.writeFileSync(path.join(pngs, `${f.id}.png`), pngHeader(1280, 800 + i * 100));
-    return f;
-  });
+/** A screen new on this branch (no before still). */
+async function fresh(n: number, extra: Partial<ReplayScreen> = {}): Promise<ReplayScreen> {
+  return { label: `/new/${n}`, text: `Screen ${n} exists`, after: await png(path.join(pngs, `new-${n}.png`), 1280, 900 + n * 100), ...extra };
 }
 
-const build = (list: Frame[], extra: Partial<Parameters<typeof buildReplay>[0]> = {}) =>
-  buildReplay({
-    frames: list,
-    pngPath: (f) => path.join(pngs, `${f.id}.png`),
-    config: { viewport: { width: 1280, height: 800 }, replay: { enabled: true, maxFrames: 60, secondsPerFrame: 1.2, maxHeight: 1600, motion: true } },
-    artifactDir,
-    scratchDir,
-    shortTree: 'abcd1234',
-    env: env(),
-    remainingMs: 20_000,
+/** A screen with a small change far down the page. */
+async function changed(n: number, extra: Partial<ReplayScreen> = {}): Promise<ReplayScreen> {
+  return {
+    label: `/changed/${n}`,
+    text: `Row ${n} shows the \u201cWaitlist\u201d badge`,
+    before: await png(path.join(pngs, `before-${n}.png`), 1280, 2400),
+    after: await png(path.join(pngs, `after-${n}.png`), 1280, 2400, [{ x: 400, y: 1600, w: 120, h: 40 }]),
     ...extra,
-  });
+  };
+}
+
+const build = (screens: ReplayScreen[], extra: Partial<Parameters<typeof buildReplay>[0]> = {}) =>
+  buildReplay({ screens, config: config(), artifactDir, scratchDir, shortTree: 'abcd1234', env: env(), remainingMs: 20_000, ...extra });
 
 describe('buildReplay', () => {
-  it('encodes H.264 yuv420p with faststart from a numbered image sequence, one frame per secondsPerFrame', async () => {
-    const outcome = await build(frames(3));
+  it('a changed screen is a before/after pair and a closer look; a new one a single shot; then the closing card', async () => {
+    const outcome = await build([await changed(1), await fresh(2)], { summary: ['Visual proof: 2 screens', '31 other routes smoke-checked: 31 clean'] });
     expect(outcome.notes).toEqual([]);
-    expect(outcome.result).toMatchObject({ path: path.join(artifactDir, 'replay-abcd1234.mp4'), frames: 3, seconds: 3.6, captions: true });
+    const units = UNITS_BEFORE + UNITS_AFTER + UNITS_ZOOM + UNITS_AFTER + 3;
+    expect(outcome.result).toMatchObject({ path: path.join(artifactDir, 'replay-abcd1234.mp4'), screens: 2, changed: 1, frames: 4, clips: 0, captions: true, seconds: Math.round(units * 0.6 * 1000) / 1000 });
     expect(fs.readFileSync(outcome.result!.path, 'utf8')).toBe('fake-mp4\n');
 
-    const args = fs.readFileSync(argsFile, 'utf8').trim().split(' ');
+    expect(calls()).toHaveLength(1);
+    const args = calls()[0]!.split(' ');
     const after = (flag: string) => args[args.indexOf(flag) + 1];
-    expect(after('-framerate')).toBe('1/1.2');
-    expect(after('-i')).toMatch(/%04d\.png$/);
+    expect(after('-framerate')).toBe('2/1.2'); // half a secondsPerFrame per tick
+    expect(after('-i')).toMatch(/%05d\.png$/);
     expect(after('-c:v')).toBe('libx264');
     expect(after('-pix_fmt')).toBe('yuv420p');
     expect(after('-movflags')).toBe('+faststart');
     expect(after('-r')).toBe('10');
-    expect(after('-t')).toBe('3.6');
-    expect(after('-vf')).toContain('drawtext=');
-    expect(after('-vf')).toContain('pad=1280:1036:'); // tallest frame 1000 px + 36 px bar
+    expect(after('-t')).toBe(String(Math.round(units * 0.6 * 1000) / 1000));
+    const vf = after('-vf')!;
+    expect(vf).toContain(`pad=1280:${800 + CAPTION_BAR}:`); // the viewport plus the bar, however tall the pages
+    // Two screens: a label and a claim line each; four badges; two card lines.
+    expect(vf.match(/drawtext=/g)).toHaveLength(2 + 2 + 4 + 2);
+    expect(vf.match(/boxcolor=/g)).toHaveLength(4);
     expect(fs.readdirSync(scratchDir)).toEqual([]); // the work dir is gone
   });
 
-  it('keeps only the latest maxFrames', async () => {
-    const outcome = await build(frames(5), {
-      config: { viewport: { width: 1280, height: 800 }, replay: { enabled: true, maxFrames: 2, secondsPerFrame: 1, maxHeight: 1600, motion: true } },
-    });
-    expect(outcome.result).toMatchObject({ frames: 2, seconds: 2 });
-    expect(fs.readFileSync(argsFile, 'utf8')).toContain('-t 2');
+  it('writes what the bar says: the screen with its place, the claim line, the badge', async () => {
+    const seen: string[] = [];
+    const spy = path.join(binDir, 'ffmpeg');
+    // Keep the text files: the fake copies them next to the args before the work dir goes.
+    fs.writeFileSync(spy, FAKE.replace('echo fake-mp4', 'cat "$(dirname "$last")"/part-0/text-*.txt > "$FAKE_TEXTS"; echo fake-mp4'), { mode: 0o755 });
+    const texts = path.join(dir, 'texts.txt');
+    await build([await changed(1)], { env: env({ FAKE_TEXTS: texts }) });
+    seen.push(fs.readFileSync(texts, 'utf8'));
+    expect(seen[0]).toContain('1/1  /changed/1');
+    expect(seen[0]).toContain('Row 1 shows the "Waitlist" badge');
+    for (const badge of ['BEFORE', 'AFTER', 'AFTER 2x']) expect(seen[0]).toContain(badge);
+  });
+
+  it('stills that do not differ say so, in one shot', async () => {
+    const same = await png(path.join(pngs, 'same.png'), 1280, 900);
+    const outcome = await build([{ label: '/same', before: same, after: same }]);
+    expect(outcome.result).toMatchObject({ screens: 1, changed: 0, frames: 1, seconds: 1.8 });
+  });
+
+  it('a before still that is gone: the screen shows as new', async () => {
+    const outcome = await build([await fresh(1, { before: path.join(pngs, 'nope.png') })]);
+    expect(outcome.result).toMatchObject({ screens: 1, changed: 0, frames: 1 });
+  });
+
+  it('replay.maxFrames keeps the first screens', async () => {
+    const outcome = await build([await fresh(1), await fresh(2), await fresh(3)], { config: config({ maxFrames: 2, secondsPerFrame: 1 }) });
+    expect(outcome.result).toMatchObject({ screens: 2, frames: 2, seconds: 3 });
+    expect(calls()[0]).toContain('-t 3 ');
   });
 
   it('skips with a note when ffmpeg is not on PATH', async () => {
-    const outcome = await build(frames(2), { env: { PATH: path.join(dir, 'nothing-here') } });
+    const outcome = await build([await fresh(1)], { env: { PATH: path.join(dir, 'nothing-here') } });
     expect(outcome).toEqual({ notes: ['replay skipped: ffmpeg not found'] });
   });
 
   it('skips when there is no libx264', async () => {
-    const outcome = await build(frames(2), { env: env({ FAKE_NO_X264: '1' }) });
+    const outcome = await build([await fresh(1)], { env: env({ FAKE_NO_X264: '1' }) });
     expect(outcome).toEqual({ notes: ['replay skipped: this ffmpeg has no libx264 encoder'] });
   });
 
-  it('without drawtext it builds without captions and notes it', async () => {
-    const outcome = await build(frames(2), { env: env({ FAKE_NO_DRAWTEXT: '1' }) });
-    expect(outcome.result).toMatchObject({ frames: 2, captions: false });
+  it('without drawtext it builds without the bar, badges or card, and notes it', async () => {
+    const outcome = await build([await changed(1)], { env: env({ FAKE_NO_DRAWTEXT: '1' }), summary: ['Visual proof: 1 screen'] });
+    expect(outcome.result).toMatchObject({ screens: 1, captions: false, seconds: 4.2 });
     expect(outcome.notes).toEqual(['replay built without captions: this ffmpeg has no drawtext filter (built without libfreetype)']);
-    const args = fs.readFileSync(argsFile, 'utf8');
-    expect(args).not.toContain('drawtext');
-    expect(args).toContain('pad=1280:900:');
+    expect(calls()[0]).not.toContain('drawtext');
+    expect(calls()[0]).toContain('pad=1280:800:');
   });
 
-  it('notes when no frame has a screenshot', async () => {
-    expect((await build([])).notes).toEqual(['replay skipped: no frames with a screenshot in this session']);
-    const list = frames(2);
-    fs.rmSync(path.join(pngs, `${list[0]!.id}.png`));
-    fs.rmSync(path.join(pngs, `${list[1]!.id}.png`));
-    expect((await build(list)).notes).toEqual(['replay skipped: no frames with a screenshot in this session']);
+  it('notes when no headline has a screenshot', async () => {
+    expect((await build([])).notes).toEqual(['replay skipped: no headline with a screenshot']);
+    expect((await build([{ label: '/gone', after: path.join(pngs, 'gone.png') }])).notes).toEqual(['replay skipped: no headline with a screenshot']);
   });
 
   it('skips up front when the remaining budget cannot fit the build', async () => {
-    const outcome = await build(frames(3), { remainingMs: 100 });
+    const outcome = await build([await fresh(1), await fresh(2), await fresh(3)], { remainingMs: 100 });
     expect(outcome.result).toBeUndefined();
-    expect(outcome.notes).toEqual([`replay skipped: 100 ms of the finish budget left, about ${estimateMs(3)} ms needed for 3 frame(s)`]);
-    expect(fs.existsSync(argsFile)).toBe(false); // the encode never started
+    expect(outcome.notes).toEqual([`replay skipped: 100 ms of the finish budget left, about ${estimateMs(3)} ms needed for 3 screen(s)`]);
+    expect(fs.existsSync(logFile)).toBe(false); // the encode never started
   });
 
   it('kills ffmpeg that overruns the remaining budget, and leaves no video behind', async () => {
     const t0 = Date.now();
-    const outcome = await build(frames(2), { env: env({ FAKE_SLEEP: '10' }), remainingMs: 1500 });
+    const outcome = await build([await fresh(1)], { env: env({ FAKE_SLEEP: '10' }), remainingMs: 2000 });
     expect(Date.now() - t0).toBeLessThan(5000);
     expect(outcome.result).toBeUndefined();
-    expect(outcome.notes).toEqual(['replay skipped: ffmpeg did not finish within the 1500 ms of finish budget left']);
+    expect(outcome.notes).toEqual(['replay skipped: ffmpeg did not finish within the 2000 ms of finish budget left']);
     expect(fs.readdirSync(artifactDir)).toEqual([]);
     expect(fs.readdirSync(scratchDir)).toEqual([]);
   });
 
-  it('a failing encode is a note with ffmpeg\'s last line, never a throw', async () => {
-    const outcome = await build(frames(2), { env: env({ FAKE_FAIL: '1' }) });
+  it("a failing encode is a note with ffmpeg's last line, never a throw", async () => {
+    const outcome = await build([await fresh(1)], { env: env({ FAKE_FAIL: '1' }) });
     expect(outcome.result).toBeUndefined();
     expect(outcome.notes).toEqual(['replay failed: Error: boom, bad filter']);
     expect(fs.readdirSync(artifactDir)).toEqual([]);
+  });
+
+  it('a still that is not an image is a note, never a throw', async () => {
+    const bad = path.join(pngs, 'bad.png');
+    fs.writeFileSync(bad, 'not a png');
+    const outcome = await build([{ label: '/bad', after: bad }]);
+    expect(outcome.result).toBeUndefined();
+    expect(outcome.notes[0]).toMatch(/^replay failed: /);
+    expect(fs.readdirSync(scratchDir)).toEqual([]);
   });
 });
 
@@ -284,39 +270,26 @@ const manifest = (duration: number, extra: Partial<ClipManifest> = {}): ClipMani
   ...extra,
 });
 
-describe('planSegments', () => {
-  const clips: Record<string, ClipManifest> = { a: manifest(5000), b: manifest(4000) };
-  const clipOf = (f: Frame) => (f.clip && clips[f.clip] ? { dir: f.clip, manifest: clips[f.clip]! } : null);
+describe('pickClips', () => {
+  const clips: Record<string, ClipManifest> = { a: manifest(5000), b: manifest(4000), c: manifest(2000) };
+  const read = (d: string) => clips[d] ?? null;
+  const screen = (clip?: string): ReplayScreen => ({ label: '/x', after: 'x.png', clip });
 
-  it('a recorded run replaces its stills where the first one was; other frames stay stills', () => {
-    const list = [frame(1), frame(2, { clip: 'a' }), frame(3, { clip: 'a' }), frame(4), frame(5), frame(6, { clip: 'b' })];
-    const segments = planSegments(list, clipOf, MAX_MOTION_MS);
-    expect(segments.map((s) => [s.kind, s.frames.map((f) => f.id)])).toEqual([
-      ['stills', ['f-000001']],
-      ['clip', ['f-000002', 'f-000003']],
-      ['stills', ['f-000004', 'f-000005']],
-      ['clip', ['f-000006']],
-    ]);
+  it('one clip per scenario run, in order; a clip that cannot be read is left out', () => {
+    expect([...pickClips([screen(), screen('a'), screen('a'), screen('nope'), screen('b')], read, MAX_MOTION_MS).keys()]).toEqual(['a', 'b']);
   });
 
-  it('the newest clips win the motion budget; older ones show as stills', () => {
-    const list = [frame(1, { clip: 'a' }), frame(2, { clip: 'b' })];
-    expect(planSegments(list, clipOf, 6000).map((s) => s.kind)).toEqual(['stills', 'clip']);
-    // One clip is always allowed, even past the budget.
-    expect(planSegments(list, clipOf, 10).map((s) => s.kind)).toEqual(['stills', 'clip']);
-    expect(planSegments(list, clipOf, 9000).map((s) => s.kind)).toEqual(['clip', 'clip']);
-  });
-
-  it('a frame whose clip cannot be read is a still', () => {
-    expect(planSegments([frame(1, { clip: 'gone' })], clipOf, MAX_MOTION_MS)).toEqual([{ kind: 'stills', frames: [frame(1, { clip: 'gone' })] }]);
+  it('the first clips win the motion budget; the first always plays', () => {
+    expect([...pickClips([screen('a'), screen('b'), screen('c')], read, 7500).keys()]).toEqual(['a', 'c']);
+    expect([...pickClips([screen('a'), screen('b')], read, 1000).keys()]).toEqual(['a']);
   });
 });
 
 describe('tickWindows', () => {
   it('one window per run of ticks with the same caption, with half-tick margins; none for no caption', () => {
-    expect(tickWindows([-1, 0, 0, 1, 1, 1], 10)).toEqual([
-      { caption: 0, from: 0.05, to: 0.25 },
-      { caption: 1, from: 0.25, to: 0.55 },
+    expect(tickWindows([-1, -1, 0, 0, 0, 1], 25)).toEqual([
+      { caption: 0, from: 1.5 / 25, to: 4.5 / 25 },
+      { caption: 1, from: 4.5 / 25, to: 5.5 / 25 },
     ]);
   });
 });
@@ -331,79 +304,71 @@ describe('buildReplay with motion clips', () => {
     return d;
   }
 
-  const motionBuild = (list: Frame[], extra: Partial<Parameters<typeof buildReplay>[0]> = {}) =>
-    build(list, { clipDir: (f) => (f.clip ? path.join(dir, 'clips', f.clip) : undefined), ...extra });
-
-  it('encodes each segment at 25 fps on the viewport canvas, then joins them without re-encoding', async () => {
-    clipDir('c1', 2000);
-    const list = frames(3);
-    list[1] = { ...list[1]!, clip: 'c1' };
-    list[2] = { ...list[2]!, clip: 'c1' };
-    const log = path.join(dir, 'log.txt');
-    const outcome = await motionBuild(list, { env: env({ FAKE_LOG: log }) });
+  it('a recorded scenario plays as its clip, in place of its stills; the parts are joined without re-encoding', async () => {
+    const clip = clipDir('c1', 2000);
+    const outcome = await build([await fresh(1), await fresh(2, { label: 'sidecar form / step-1', clip }), await fresh(3, { label: 'sidecar form / step-2', clip })]);
     expect(outcome.notes).toEqual([]);
-    expect(outcome.result).toMatchObject({ frames: 3, clips: 1, seconds: 1.2 + 2, captions: true });
+    expect(outcome.result).toMatchObject({ screens: 3, frames: 1, clips: 1, seconds: 3.8, captions: true });
 
-    const calls = fs.readFileSync(log, 'utf8').trim().split('\n');
-    expect(calls).toHaveLength(3); // the still, the clip, the join
-    expect(calls[0]).toContain('-framerate 1/1.2');
-    expect(calls[0]).toMatch(/%05d\.png/);
-    expect(calls[1]).toContain('-framerate 25');
-    expect(calls[1]).toMatch(/%05d\.jpg/);
-    for (const call of calls.slice(0, 2)) {
+    expect(calls()).toHaveLength(3); // the still, the clip, the join
+    expect(calls()[0]).toContain('-framerate 2/1.2');
+    expect(calls()[0]).toMatch(/%05d\.png/);
+    expect(calls()[1]).toContain('-framerate 25');
+    expect(calls()[1]).toMatch(/%05d\.jpg/);
+    for (const call of calls().slice(0, 2)) {
       expect(call).toContain('-r 25');
       expect(call).toContain('-video_track_timescale 12800');
-      expect(call).toContain('pad=1280:836:'); // the viewport plus the caption bar, whatever the stills' height
+      expect(call).toContain(`pad=1280:${800 + CAPTION_BAR}:`);
       expect(call).toContain('drawtext=');
+      expect(call).not.toContain('faststart');
     }
-    expect(calls[1]).toContain('-t 2 ');
-    expect(calls[2]).toContain('-f concat -safe 0');
-    expect(calls[2]).toContain('-c copy -movflags +faststart');
+    expect(calls()[1]).toContain('-t 2 ');
+    expect(calls()[2]).toContain('-f concat -safe 0');
+    expect(calls()[2]).toContain('-c copy -movflags +faststart');
     expect(fs.readdirSync(scratchDir)).toEqual([]);
   });
 
-  it('without drawtext every part leaves the caption bar out', async () => {
-    clipDir('c1', 1000);
-    const list = frames(2);
-    list[1] = { ...list[1]!, clip: 'c1' };
-    const log = path.join(dir, 'log.txt');
-    const outcome = await motionBuild(list, { env: env({ FAKE_LOG: log, FAKE_NO_DRAWTEXT: '1' }) });
-    expect(outcome.result).toMatchObject({ clips: 1, captions: false });
-    expect(outcome.notes).toEqual(['replay built without captions: this ffmpeg has no drawtext filter (built without libfreetype)']);
-    const calls = fs.readFileSync(log, 'utf8');
-    expect(calls).not.toContain('drawtext');
-    expect(calls.match(/pad=1280:800:/g)).toHaveLength(2);
+  it('a scenario still that changed comes again after the clip, set against its before', async () => {
+    const clip = clipDir('c1', 1000);
+    const outcome = await build([await changed(1, { label: 'sidecar form / step-1', clip })]);
+    expect(outcome.result).toMatchObject({ screens: 1, changed: 1, frames: 3, clips: 1, seconds: 5.2 });
+    expect(calls()).toHaveLength(3); // the clip, the pair, the join
+    expect(calls()[0]).toMatch(/%05d\.jpg/);
+    expect(calls()[1]).toMatch(/%05d\.png/);
   });
 
-  it('replay.motion: false, no clip dir or no readable clip: the stills-only build', async () => {
-    clipDir('c1', 1000);
-    const list = frames(2);
-    list[1] = { ...list[1]!, clip: 'c1' };
-    const off = await motionBuild(list, {
-      config: { viewport: { width: 1280, height: 800 }, replay: { enabled: true, maxFrames: 60, secondsPerFrame: 1.2, maxHeight: 1600, motion: false } },
-    });
-    expect(off.result).toMatchObject({ clips: 0, seconds: 2.4 });
-    expect(fs.readFileSync(argsFile, 'utf8')).toContain('-r 10');
-    const missing = await motionBuild([{ ...list[0]!, clip: 'nope' }]);
-    expect(missing.result).toMatchObject({ clips: 0 });
+  it('without drawtext every part leaves the bar out', async () => {
+    const clip = clipDir('c1', 1000);
+    const outcome = await build([await fresh(1), await fresh(2, { clip })], { env: env({ FAKE_NO_DRAWTEXT: '1' }) });
+    expect(outcome.result).toMatchObject({ clips: 1, captions: false });
+    const all = calls().join('\n');
+    expect(all).not.toContain('drawtext');
+    expect(all.match(/pad=1280:800:/g)).toHaveLength(2);
+  });
+
+  it('replay.motion: false, or no readable clip: the stills-only build', async () => {
+    const clip = clipDir('c1', 1000);
+    const screens = [await fresh(1), await fresh(2, { clip })];
+    const off = await build(screens, { config: config({ motion: false }) });
+    expect(off.result).toMatchObject({ clips: 0, frames: 2, seconds: 3.6 });
+    expect(calls()).toHaveLength(1);
+    expect(calls()[0]).toContain('-r 10');
+    const missing = await build([await fresh(3, { clip: path.join(dir, 'clips', 'nope') })]);
+    expect(missing.result).toMatchObject({ clips: 0, frames: 1 });
   });
 
   it('falls back to stills when the motion encode cannot fit the budget, and says so', async () => {
-    clipDir('long', 100_000);
-    const list = frames(2);
-    list[1] = { ...list[1]!, clip: 'long' };
-    const segments = planSegments(list, (f) => (f.clip ? { dir: 'x', manifest: manifest(100_000) } : null), MAX_MOTION_MS);
-    const need = estimateMotionMs(segments, 1.2);
-    const outcome = await motionBuild(list, { remainingMs: 5000 });
+    const clip = clipDir('long', 100_000);
+    const need = estimateMotionMs(2, [manifest(100_000)]);
+    const outcome = await build([await fresh(1), await fresh(2, { clip })], { remainingMs: 5000 });
     expect(need).toBeGreaterThan(5000);
     expect(outcome.result).toMatchObject({ clips: 0, frames: 2 });
     expect(outcome.notes).toEqual([`replay shows stills only: about ${need} ms needed for its motion clips, 5000 ms of the finish budget left`]);
   });
 
-  it('a failing segment encode is a note, and nothing is left behind', async () => {
-    clipDir('c1', 1000);
-    const list = frames(1).map((f) => ({ ...f, clip: 'c1' }));
-    const outcome = await motionBuild(list, { env: env({ FAKE_FAIL: '1' }) });
+  it('a failing part encode is a note, and nothing is left behind', async () => {
+    const clip = clipDir('c1', 1000);
+    const outcome = await build([await fresh(1, { clip })], { env: env({ FAKE_FAIL: '1' }) });
     expect(outcome.result).toBeUndefined();
     expect(outcome.notes).toEqual(['replay failed: Error: boom, bad filter']);
     expect(fs.readdirSync(artifactDir)).toEqual([]);

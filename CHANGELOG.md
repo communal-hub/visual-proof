@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.14.0
+
+The replay video is about the change. It used to be the session: every frame the watcher captured, in the order
+captured, 1.2 s each, whole pages scaled down to fit, captioned with the route, the source file and the time. A
+screen saved ten times showed ten times, nothing said what had changed, and a change far down a long page was a few
+pixels tall.
+
+### Changed
+
+- The replay has one scene per headline, in the order of the proof block, from its still at HEAD. A screen with a
+  merge-base still (`visual-proof before`) shows `BEFORE`, then `AFTER`, on the same part of the page; a small
+  change gets a closer look at 2x. A screen whose stills do not differ says `NO VISIBLE CHANGE`; one without a
+  before still says `NEW`.
+- The picture is the page at full size around the change (the stills are compared to find it), with the change
+  ringed, instead of the whole page scaled to fit.
+- The bar under the picture says which screen this is, its place (`2/5`), and what the change should show there
+  (the screen's line in the claim, else its caption), in place of the source file and capture time. The video ends
+  on a card with the number of screens and the impact smoke check.
+- A sidecar scenario's clip stands for its stills, which are no longer shown again after it (one that differs from
+  its before still follows as a pair). Clip captions no longer repeat the scenario name on every step.
+- The proof block line counts screens: `[Replay](...) · 3 screen(s), 9 s`. `finish --json`'s `replay` gains
+  `screens` and `changed`; `frames` now counts the shots shown.
+- `replay.maxFrames` caps the headlines shown (the first ones) rather than the session frames (the latest).
+  `replay.secondsPerFrame` is the pace: a before still shows that long, an after still one and a half times as long.
+- `replay.maxHeight` is unused (the canvas is always the viewport); it is still accepted.
+
 ## 0.13.0
 
 Visual proof stops being the bottleneck of an agent run. In 10 Devin ticket sessions on v0.11/v0.12 it took about
