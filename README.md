@@ -82,7 +82,7 @@ Only `appUrl` is required.
 | `blockHosts` | analytics and trackers, see below | hostname globs whose requests are aborted before navigation (replaces the default list; `[]` blocks nothing) |
 | `allowHosts` | `[]` | hostname globs exempt from `blockHosts` |
 | `maxFrames` | `200` | oldest frames are evicted beyond this |
-| `finishBudgetMs` | `25000` | time `finish` has for its own work: reading frames, model decisions, the replay video. Waiting for the watcher is not counted (v0.13) |
+| `finishBudgetMs` | `25000` | time `finish` has for its own work: reading frames, model decisions, the replay video. Waiting for the watcher is not counted (v0.13). Running out while the replay is built only skips the replay |
 | `finishWaitMs` | `150000` | how long `finish` waits for the watcher to capture the headlines (impact routes are never waited for). With the default budget, `finish` stays under a 280 s agent shell limit |
 | `baseRef` | `main` | branch that `finish` diffs against |
 | `decisions` | see "Model decisions" | OpenRouter-backed checks at bounded decision points: `enabled`, `model`, `triage`, `prune`, `verdict`, `captions`, `budgetMs` |
@@ -395,7 +395,9 @@ It only ever adds a note, never a failure: `replay skipped: ffmpeg not found`; `
 ...` when ffmpeg has no `drawtext` filter or no font (Homebrew's default `ffmpeg` has none; `ffmpeg-full` does):
 the video then has no bar, no badges and no closing card, only the pictures and the ring; `replay skipped: ...`
 when there is no libx264, no headline with a still, or the build does not fit in what is left of `finishBudgetMs`
-(ffmpeg is killed when it overruns); `replay failed: <ffmpeg's last line>`. It is built only when the proof has no
+(ffmpeg is killed when it overruns), or the budget runs out while it is built (`replay skipped: the finish budget of
+25000 ms ran out while it was being built`: the proof block is already complete, and passes without the video);
+`replay failed: <ffmpeg's last line>`. It is built only when the proof has no
 failures. `replay.enabled: false` turns it off. `replay.maxHeight` is no longer used (the canvas is the viewport)
 and is ignored. `doctor` has a `sidecars` row (scenarios found, parse errors) and a `replay` row (ffmpeg found,
 version, drawtext).

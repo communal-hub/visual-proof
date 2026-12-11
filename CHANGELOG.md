@@ -13,6 +13,11 @@
   were ignored, so only a real edit brought them back.
 - A (re)started watcher counts the first save of each file the branch changed even when the bytes are the same, so
   re-saving the changed files after a restart captures them again (the v0.13 content check had made such saves no-ops).
+- `finish` no longer fails a complete proof with `truncated: finish budget of ... ms exceeded` when the budget runs out
+  while the replay video is built (the ffmpeg probe, rendering the shots and the encode, which grow with the screens
+  and sidecar clips). The replay is skipped with a note, `replay skipped: the finish budget of 25000 ms ran out while
+  it was being built`, and no video is left in the artifact dir. Running out earlier (reading frames, decisions) is
+  still a truncation.
 
 ## 0.14.0
 

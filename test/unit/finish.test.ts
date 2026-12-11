@@ -10,7 +10,8 @@ import { sidecarRoute } from '../../src/sidecar.js';
 import { setSessionParams } from '../../src/resolve/session-params.js';
 import { Timeline, type NewFrame } from '../../src/timeline.js';
 import type { FrameStatus } from '../../src/triage.js';
-import { commitAll, git, initRepo, tmpDir, write } from './helpers.js';
+import { commitAll, git, initRepo, png, tmpDir, write } from './helpers.js';
+import { resetFfmpegProbes } from '../../src/replay.js';
 
 let repo: string;
 let dirs: Dirs;
@@ -493,6 +494,26 @@ describe('runFinish', () => {
     expect(result.ok).toBe(false);
     expect(result.failures.some((f) => f.startsWith('truncated: finish budget of 1 ms exceeded'))).toBe(true);
     expect(fs.readFileSync(result.proofBlockPath, 'utf8')).toContain('truncated');
+  });
+
+  it('a budget that runs out while the replay is built skips the replay with a note, not the proof', async () => {
+    resetFfmpegProbes();
+    const bin = tmpDir('vp-finish-bin-');
+    // An ffmpeg that takes longer to answer than the whole budget.
+    fs.writeFileSync(path.join(bin, 'ffmpeg'), '#!/bin/bash\nsleep 3\necho "ffmpeg version 0.0-fake"\n', { mode: 0o755 });
+    configure({ replay: { enabled: true } });
+    editAndCommit('src/pages/A.vue');
+    await frame('/a');
+    const timeline = new Timeline(dirs.scratchDir, config.maxFrames);
+    await png(timeline.pngPath(timeline.list().at(-1)!), 1280, 800);
+    const t0 = Date.now();
+    const result = await finish({ budgetMs: 800, env: { ...env, PATH: `${bin}:/bin:/usr/bin` } });
+    expect(Date.now() - t0).toBeLessThan(2500);
+    expect(result).toMatchObject({ ok: true, truncated: false, failures: [] });
+    expect(result.replay).toBeUndefined();
+    expect(result.notes).toContain('replay skipped: the finish budget of 800 ms ran out while it was being built');
+    expect(result.routes).toEqual([expect.objectContaining({ route: '/a', status: 'clean' })]);
+    resetFfmpegProbes();
   });
 
   it('truncates when a step never returns, within the budget', async () => {
