@@ -136,19 +136,21 @@ export async function runBefore(config: Config, opts: BeforeOptions = {}): Promi
     }
     scenarios.push({ file, text });
   }
-  // v0.13: a before frame at the merge-base tree is already the answer (an earlier \`before\`, or \`before --claim\` run
-  // while the agent coded); the merge-base does not move with the agent's commits.
+  // v0.13: a clean before frame at the merge-base tree is already the answer (an earlier \`before\`, or \`before --claim\`
+  // run while the agent coded); the merge-base does not move with the agent's commits. A frame that is not clean (an
+  // error, a blank page from a cold merge-base Vite, a failed sidecar step) is taken again: finish does not show it.
   const todoRoutes = routes.filter((route) => {
     const target = concrete(route.route);
     const frame = target === null ? undefined : (timeline.latestAtTree(target, base.tree) ?? timeline.latestAtTree(route.routeKey, base.tree));
-    if (frame) result.captures.push({ label: route.route, status: frame.status, frameId: frame.id, already: true });
-    return !frame;
+    const reuse = frame?.status === 'clean';
+    if (reuse) result.captures.push({ label: route.route, status: frame.status, frameId: frame.id, already: true });
+    return !reuse;
   });
   const todoScenarios = scenarios.filter(({ file, text }) => {
     const sidecar = parseSidecar(text, file);
     const hash = scenarioHash(text);
     const frames = sidecar.stills.map((still) => timeline.latestAtTree(sidecarRoute(file, still), base.tree));
-    if (sidecar.stills.length === 0 || frames.some((f) => !f || f.scenarioHash !== hash)) return true;
+    if (sidecar.stills.length === 0 || frames.some((f) => !f || f.scenarioHash !== hash || f.status !== 'clean')) return true;
     sidecar.stills.forEach((still, i) => result.captures.push({ label: `sidecar ${sidecar.name} / ${still}`, status: frames[i]!.status, frameId: frames[i]!.id, already: true }));
     return false;
   });

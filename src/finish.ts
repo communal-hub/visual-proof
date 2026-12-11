@@ -194,6 +194,8 @@ interface State {
   noScreenChanges: boolean;
   truncated: boolean;
   replay?: ReplayResult;
+  /** Set while the replay is built: everything else is done, so running out of budget then costs only the replay. */
+  replaying?: boolean;
   /** Set once the result is final; a late-finishing step must not touch anything after that. */
   closed: boolean;
   /** A4 decisions: the summary footer and the advisory claim check, set once the decision phase is over. */
@@ -260,7 +262,9 @@ export async function runFinish(config: Config, opts: FinishOptions = {}): Promi
   core.catch(() => {}); // after an expiry its rejection must not go unhandled
   try {
     const outcome = await Promise.race([core.then(() => 'done' as const), expired]);
-    if (outcome === 'expired') state.truncated = true;
+    // The replay is optional and comes last: a budget that runs out while it is built leaves a complete proof block.
+    if (outcome === 'expired' && state.replaying) state.notes.push(`replay skipped: the finish budget of ${budgetMs} ms ran out while it was being built`);
+    else if (outcome === 'expired') state.truncated = true;
   } finally {
     clearTimeout(timer);
     state.closed = true;
@@ -383,6 +387,10 @@ async function gather(
   }
   for (const file of graphFailed ? [] : resolution.unmapped) {
     // (with no graph every file is unmapped; the graph failure above already says why)
+    if (!fs.existsSync(path.join(config.repoDir, file))) {
+      state.notes.push(`${file} was deleted on this branch: nothing renders it, so there is no screen to prove; skipped`);
+      continue;
+    }
     state.failures.push(`no route for ${file} (not reachable from routeFiles; add staticRoutes or ignoreScreenGlobs)`);
   }
 
@@ -816,6 +824,7 @@ async function addReplay(
       clip: timeline.clipPath(frame),
     });
   }
+  state.replaying = true;
   const outcome = await buildReplay({
     screens,
     summary: replaySummary(state, screens.length),
@@ -827,6 +836,7 @@ async function addReplay(
     remainingMs: deadline - now(),
   });
   if (state.closed) return;
+  state.replaying = false;
   state.notes.push(...outcome.notes);
   if (outcome.result) state.replay = outcome.result;
 }

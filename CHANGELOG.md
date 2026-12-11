@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `before` reuses only clean before frames. A frame that is an error, blank (captured while the merge-base Vite was
+  cold) or loading, and a sidecar with any still that is not clean (a failed step), is captured again on the next run,
+  instead of being kept until its line was deleted from `before/index.jsonl` by hand.
+- The watcher no longer loses captures it gave up on. Routes and sidecars dropped after `giving up after repeated
+  changes`, and a batch refused for a stale freshness marker, are queued again by the next save (one that writes the
+  same bytes included) or the next claim request (`finish`, `ready --claim`). Before, saves with identical content
+  were ignored, so only a real edit brought them back.
+- A (re)started watcher counts the first save of each file the branch changed even when the bytes are the same, so
+  re-saving the changed files after a restart captures them again (the v0.13 content check had made such saves no-ops).
+- `finish` no longer fails a complete proof with `truncated: finish budget of ... ms exceeded` when the budget runs out
+  while the replay video is built (the ffmpeg probe, rendering the shots and the encode, which grow with the screens
+  and sidecar clips). The replay is skipped with a note, `replay skipped: the finish budget of 25000 ms ran out while
+  it was being built`, and no video is left in the artifact dir. Running out earlier (reading frames, decisions) is
+  still a truncation.
+- A sidecar `fill` selector may hold spaces inside brackets or parentheses without quoting it:
+  `fill [data-test="first name"] Ada` and `fill input:near(:text("First name")) Ada` take the whole selector. Before,
+  it ended at the first space (a quoted selector, `fill "[data-test='first name']" Ada`, already worked). A bracket
+  that never closes ends the selector at the first space, as before.
+- `finish` skips a screen file the branch deleted with a note (`src/pages/Old.vue was deleted on this branch: nothing
+  renders it, so there is no screen to prove; skipped`) instead of failing with `no route for src/pages/Old.vue`.
+  `classify` still flags a path that reaches no route, existing or not, since it is also asked about planned files.
+
 ## 0.14.0
 
 The replay video is about the change. It used to be the session: every frame the watcher captured, in the order

@@ -82,7 +82,7 @@ Only `appUrl` is required.
 | `blockHosts` | analytics and trackers, see below | hostname globs whose requests are aborted before navigation (replaces the default list; `[]` blocks nothing) |
 | `allowHosts` | `[]` | hostname globs exempt from `blockHosts` |
 | `maxFrames` | `200` | oldest frames are evicted beyond this |
-| `finishBudgetMs` | `25000` | time `finish` has for its own work: reading frames, model decisions, the replay video. Waiting for the watcher is not counted (v0.13) |
+| `finishBudgetMs` | `25000` | time `finish` has for its own work: reading frames, model decisions, the replay video. Waiting for the watcher is not counted (v0.13). Running out while the replay is built only skips the replay |
 | `finishWaitMs` | `150000` | how long `finish` waits for the watcher to capture the headlines (impact routes are never waited for). With the default budget, `finish` stays under a 280 s agent shell limit |
 | `baseRef` | `main` | branch that `finish` diffs against |
 | `decisions` | see "Model decisions" | OpenRouter-backed checks at bounded decision points: `enabled`, `model`, `triage`, `prune`, `verdict`, `captions`, `budgetMs` |
@@ -291,7 +291,7 @@ still refund-modal
 | --- | --- |
 | `goto <route key or path>` | load a page. A route key (`/manage/invoices/:id`) is filled through `routeParams`, then `routeParamsFile`, then `paramSources`; a concrete path (`/manage/invoices/1?tab=2`) is used as is. Must start with `/` |
 | `click <selector>` | click the first match once it is visible. The rest of the line is the selector, spaces included |
-| `fill <selector> <text...>` | fill an input. The selector is the first word (or a quoted string when it has spaces); the text is the rest of the line, or one quoted string. `""` is empty text |
+| `fill <selector> <text...>` | fill an input. The selector is the first word, where spaces inside `[...]` or `(...)` do not end it (`[data-test="a b"]`), or a quoted string; the text is the rest of the line, or one quoted string. `""` is empty text |
 | `press <key>` | press a key on the page (`Enter`, `Escape`, `Control+A`) |
 | `wait <selector \| ms>` | wait until the selector is visible, or sleep `ms` (1 to 30000, `wait 500` or `wait 500ms`) |
 | `still <name>` | settle the page and take a still. Names are letters, digits, `.`, `_`, `-`, unique in the file |
@@ -395,7 +395,9 @@ It only ever adds a note, never a failure: `replay skipped: ffmpeg not found`; `
 ...` when ffmpeg has no `drawtext` filter or no font (Homebrew's default `ffmpeg` has none; `ffmpeg-full` does):
 the video then has no bar, no badges and no closing card, only the pictures and the ring; `replay skipped: ...`
 when there is no libx264, no headline with a still, or the build does not fit in what is left of `finishBudgetMs`
-(ffmpeg is killed when it overruns); `replay failed: <ffmpeg's last line>`. It is built only when the proof has no
+(ffmpeg is killed when it overruns), or the budget runs out while it is built (`replay skipped: the finish budget of
+25000 ms ran out while it was being built`: the proof block is already complete, and passes without the video);
+`replay failed: <ffmpeg's last line>`. It is built only when the proof has no
 failures. `replay.enabled: false` turns it off. `replay.maxHeight` is no longer used (the canvas is the viewport)
 and is ignored. `doctor` has a `sidecars` row (scenarios found, parse errors) and a `replay` row (ffmpeg found,
 version, drawtext).
@@ -687,9 +689,11 @@ yet. Exit codes: 0 every headline captured, 1 one could not be, 3 setup (no merg
 **Before the edits (v0.13).** `npx visual-proof before --claim` captures the screens the claim names (route lines,
 and the scenarios of `sidecar <name> / <still>` lines) instead of the headlines of the diff, so it works with an
 empty diff, before any commit. Write the claim, start it in the background, and code meanwhile: it is off the
-critical path. A screen that already has a before frame at the merge-base tree is not captured again (by `before
+critical path. A screen that already has a clean before frame at the merge-base tree is not captured again (by `before
 --claim` or by `before`; the merge-base does not move with your commits), and when all of them have one no server is
-started (`before /a at merge-base 1a2b3c4d: clean (captured earlier)`). Sidecars are replayed as committed; an
+started (`before /a at merge-base 1a2b3c4d: clean (captured earlier)`). A before frame that is not clean (an error, a
+blank page captured while the merge-base Vite was cold, a sidecar whose step failed) is taken again on the next run,
+so rerunning `before` is the way to retry it. Sidecars are replayed as committed; an
 uncommitted one is skipped with a note, or replayed as it is on disk with `--working-tree-sidecars`. A claim line
 that names neither a route nor a sidecar still is noted. Because it does not diff anything, it is also the way to
 capture before frames on a branch with no commits of its own yet.
@@ -782,8 +786,8 @@ carried one is noted (`/a carried forward from tree 1a2b3c4d: ...`) and listed a
 It never falls back to an earlier clean frame behind a newer one that is not clean.
 
 A changed screen file that maps to no route still fails `finish` (add `staticRoutes` or
-`ignoreScreenGlobs`), but the watcher now re-captures every route captured this session when one
-changes, exactly as for a backend change, so the other frames stay at HEAD. The diff anchor
+`ignoreScreenGlobs`); one the branch deleted is skipped with a note (nothing can render it). The watcher
+re-captures every route captured this session when an unmapped file changes, exactly as for a backend change, so the other frames stay at HEAD. The diff anchor
 (`anchor` in `status.json`, the commit `finish` diffs from when the base ref gives nothing) is kept
 in `anchors.json` keyed by repo root and branch: a restarted watcher on the same branch reuses the
 earliest anchor while it is still an ancestor of HEAD and less than 24 h old, otherwise it starts
@@ -801,7 +805,10 @@ as a whole. Kept frames are recorded at the tree after the capture (nothing they
 the dropped routes and scenarios are queued again (waiting on the HMR barrier for the screen files that changed), and
 the log says `kept N frame(s), discarded M: <why>; stale: /a (src/pages/A.vue)`. When this cannot be established (no
 import graph, git cannot compare the trees, a trigger that only counts events) the whole batch is discarded and
-re-queued as before. Either way a batch is re-queued at most twice (`giving up after repeated changes`).
+re-queued as before. Either way a batch is re-queued at most twice (`giving up after repeated changes`). What was
+given up on, and a batch refused for a stale freshness marker, is not dropped: the next save (even one that writes
+the same bytes) or the next claim request from `finish` or `ready --claim` queues it again, logged as
+`<why>: capturing again what was given up on (/a, ...)`.
 
 **Saves that change nothing (v0.13).** The watcher compares content, not events. It knows every watched file's git
 blob id from the tree it started at, and remembers the content of each file at its last event; a write that leaves
@@ -810,7 +817,10 @@ a file as it was (a `touch`, an amend or a pre-commit hook that rewrites the sam
 logged as `ignored: lang/en-CA.json written with the same content (nothing to capture)`. The content is read when the event is
 handled, so a save and its revert that both land before that are seen as no change, like the file as it ended up. A file the starting tree
 does not have (a gitignored one) counts on its first event and is remembered from then on. Files over 16 MB are not
-hashed and always count.
+hashed and always count. The files the branch changed (against `baseRef`, plus uncommitted ones) are left out of the
+starting content: a restarted watcher has lost what was pending, so the first save of each after it starts counts
+even with the same bytes, and a supervisor that re-saves the branch's changed files after a restart gets them
+captured again.
 
 **Sidecar edits (v0.13).** A sidecar file only ever makes its own run stale: a change during a capture that touched
 only sidecar files keeps every route frame even when there is no import graph, and a sidecar edit (or amend) replays

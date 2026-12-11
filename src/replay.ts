@@ -508,6 +508,8 @@ export async function buildReplay(options: BuildReplayOptions): Promise<BuildRep
         const failed = encodeFailure(result, video, outOfTime);
         if (failed) return { notes: [...notes, failed] };
       }
+      // finish has moved on without the replay once its budget is gone: no video it does not link.
+      if (Date.now() >= deadline) return { notes: [...notes, outOfTime] };
       fs.mkdirSync(options.artifactDir, { recursive: true });
       fs.copyFileSync(video, out);
       return {

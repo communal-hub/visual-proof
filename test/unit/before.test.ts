@@ -79,6 +79,53 @@ describe('before --claim (v0.13)', () => {
     expect(again.notes.at(-1)).toMatch(/every screen already has a before frame at merge-base/);
   });
 
+  it('takes a blank or error before frame again on a rerun and reuses only clean ones', async () => {
+    claim('- /a: the picker\n- /b: the list\n');
+    let signals: CaptureSignals = { ...clean, appRootChildCount: 0 };
+    const flaky = async (): Promise<Capturer> => ({
+      ...(await launch()),
+      capture: async (url) => {
+        captured.push(url);
+        return { png: Buffer.from(url), signals: url.endsWith('/b') ? clean : signals, finalUrl: url };
+      },
+    });
+    const first = await before({ launch: flaky });
+    expect(first.captures).toEqual([expect.objectContaining({ label: '/a', status: 'blank' }), expect.objectContaining({ label: '/b', status: 'clean' })]);
+
+    signals = { ...clean, consoleErrors: ['boom'] };
+    captured = [];
+    const second = await before({ launch: flaky });
+    expect(captured).toEqual(['http://app.test/a']);
+    expect(second.captures).toEqual([expect.objectContaining({ label: '/b', already: true }), expect.objectContaining({ label: '/a', status: 'error' })]);
+
+    signals = clean;
+    captured = [];
+    const third = await before({ launch: flaky });
+    expect(captured).toEqual(['http://app.test/a']);
+    expect(third.captures).toContainEqual(expect.objectContaining({ label: '/a', status: 'clean' }));
+    captured = [];
+    await before({ launch: flaky });
+    expect(captured).toEqual([]);
+  });
+
+  it('replays a sidecar again when one of its before stills is an error frame', async () => {
+    claim('- sidecar pick / open: the modal\n');
+    let failed = true;
+    const failing = async (): Promise<Capturer> => ({
+      ...(await launch()),
+      runScenario: async (plan: ScenarioPlan) => {
+        scenarios.push(plan.file);
+        const signals: CaptureSignals = failed ? { ...clean, stepFailure: 'line 1 goto /a: timeout' } : clean;
+        return { stills: [{ name: 'open', at: new Date().toISOString(), png: Buffer.from('s'), signals, renderedFiles: null, steps: [], failed }], ms: 1 };
+      },
+    });
+    expect((await before({ launch: failing })).captures).toEqual([expect.objectContaining({ status: 'error' })]);
+    failed = false;
+    expect((await before({ launch: failing })).captures).toEqual([expect.objectContaining({ status: 'clean' })]);
+    expect((await before({ launch: failing })).captures).toEqual([expect.objectContaining({ status: 'clean', already: true })]);
+    expect(scenarios).toHaveLength(2);
+  });
+
   it('skips an uncommitted sidecar and says so, unless asked for the working tree', async () => {
     write(repo, '.visual-proof/sidecars/new.vp', 'goto /a\nstill fresh\n');
     claim('- sidecar new / fresh: x\n');

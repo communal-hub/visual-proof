@@ -104,6 +104,10 @@ let capturer: FakeCapturer;
 let barrier: FakeBarrier;
 let pushBatch: (batch: Partial<WatchBatch>) => void;
 let fireEvent: () => void;
+/** A save that wrote the same bytes, as the real trigger reports it. */
+let fireUnchanged: (file: string) => void;
+/** The content baseline the watcher handed its trigger. */
+let triggerBaseline: ReadonlyMap<string, string> | undefined;
 let fireSession: () => void;
 let fireClaim: () => void;
 let fireRequest: () => void;
@@ -177,6 +181,8 @@ async function start(overrides: Parameters<typeof startWatch>[1] = {}): Promise<
       pushBatch = (batch) =>
         options.onBatch({ screen: [], backend: [], startedAt: Date.now(), ...batch });
       fireEvent = () => options.onEvent?.();
+      fireUnchanged = (file) => options.onUnchanged?.(file);
+      triggerBaseline = options.baseline;
       return {
         eventCount: () => eventCounter,
         eventsSince: (count: number) => (eventPaths === null ? null : eventPaths.slice(count)),
@@ -542,6 +548,76 @@ describe('tree stability', () => {
     expect(logText()).toContain('giving up after repeated changes');
   });
 
+  it('captures what it gave up on at the next save, even one that wrote the same bytes', async () => {
+    await start({ maxRequeues: 1 });
+    let n = 0;
+    capturer.onCapture = () => {
+      tree = String(++n).padStart(40, '0');
+    };
+    pushBatch({ screen: ['src/pages/Home.vue'] });
+    await nextBatch(2);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(logText()).toContain('giving up after repeated changes');
+    expect(timeline().list()).toEqual([]);
+
+    capturer.onCapture = () => {};
+    fireUnchanged('src/pages/Home.vue');
+    await nextBatch(3);
+    expect(batches[2]!.outcome).toBe('captured');
+    expect(timeline().list().map((f) => f.route)).toEqual(['/']);
+    expect(logText()).toContain('src/pages/Home.vue saved with the same content: capturing again what was given up on (/)');
+
+    fireUnchanged('src/pages/Home.vue');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(batches).toHaveLength(3);
+  });
+
+  it('captures what it gave up on when finish or ready --claim asks for the claim screens', async () => {
+    await start({ maxRequeues: 0 });
+    capturer.onCapture = () => {
+      tree = 'b'.repeat(40);
+    };
+    pushBatch({ screen: ['src/pages/Home.vue'] });
+    await nextBatch();
+    expect(batches[0]!.outcome).toBe('discarded');
+    capturer.onCapture = () => {};
+    requestClaimCapture(path.join(dirs.statusDir, 'claim-request.json'), 'finish');
+    fireRequest();
+    await nextBatch(2);
+    expect(timeline().list().map((f) => f.route)).toEqual(['/']);
+  });
+
+  it('captures a batch refused for a stale marker at the next save that wrote the same bytes', async () => {
+    await start();
+    fs.rmSync(path.join(repo, '.hot'));
+    pushBatch({ screen: ['src/pages/Home.vue'] });
+    await nextBatch();
+    expect(batches[0]!.outcome).toBe('refused');
+
+    fs.writeFileSync(path.join(repo, '.hot'), 'x');
+    fireUnchanged('src/pages/Home.vue');
+    await nextBatch(2);
+    expect(timeline().list().map((f) => f.route)).toEqual(['/']);
+  });
+
+  it('leaves the files the branch changed out of the content baseline, so their first save after a restart counts', async () => {
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'config', 'user.name', 'Test');
+    git(repo, 'config', 'user.email', 'test@example.test');
+    git(repo, 'config', 'commit.gpgsign', 'false');
+    for (const f of ['src/pages/Home.vue', 'src/pages/Detail.vue']) {
+      fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true });
+      fs.writeFileSync(path.join(repo, f), `<template>${f}</template>\n`);
+    }
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'base');
+    git(repo, 'checkout', '-q', '-b', 'work');
+    fs.writeFileSync(path.join(repo, 'src/pages/Home.vue'), '<template>edited</template>\n');
+    await start({ treeHash: workingTreeHash });
+    expect(triggerBaseline?.has('src/pages/Detail.vue')).toBe(true);
+    expect(triggerBaseline?.has('src/pages/Home.vue')).toBe(false);
+  });
+
   it('discards and re-captures when a file event arrived during the capture even though the tree hash is unchanged (A -> B -> A)', async () => {
     await start();
     const discarded: Array<{ requeued: boolean; before: string; after: string; events: number }> = [];
@@ -639,7 +715,9 @@ describe('backend batches', () => {
     fs.writeFileSync(path.join(repo, '.hot'), 'x');
     pushBatch({ backend: ['server/data.json'] });
     await nextBatch(2);
-    expect(capturer.urls).toEqual([]);
+    // The refused screen batch is redone by the next save (as a screen capture), not re-captured as a session route.
+    expect(capturer.urls).toEqual(['http://app.test/']);
+    expect(timeline().list()).toEqual([expect.objectContaining({ route: '/', trigger: 'screen' })]);
   });
 
   it('a mixed batch captures the screen routes plus session routes once each, screen trigger winning', async () => {
