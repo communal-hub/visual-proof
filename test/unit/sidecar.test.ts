@@ -86,6 +86,15 @@ describe('parseSidecar', () => {
       expect(fill('"input[name=\'first name\']" Ada').steps[1]).toMatchObject({ selector: "input[name='first name']", value: 'Ada' });
     });
 
+    it('keeps spaces inside brackets and parentheses in an unquoted selector', () => {
+      expect(fill('[data-test="a b"] Ada Lovelace').steps[1]).toMatchObject({ selector: '[data-test="a b"]', value: 'Ada Lovelace' });
+      expect(fill('input[name="first name"] "Ada"').steps[1]).toMatchObject({ selector: 'input[name="first name"]', value: 'Ada' });
+      expect(fill('[aria-label="a ] b"] x').steps[1]).toMatchObject({ selector: '[aria-label="a ] b"]', value: 'x' });
+      expect(fill('input:near(:text("First name")) Ada').steps[1]).toMatchObject({ selector: 'input:near(:text("First name"))', value: 'Ada' });
+      expect(fill('input (a [b').steps[1]).toMatchObject({ selector: 'input', value: '(a [b' });
+      expect(fill('[name=q x').steps[1]).toMatchObject({ selector: '[name=q', value: 'x' });
+    });
+
     it('reports an unterminated quote', () => {
       expect(fill('[name=q] "oops').errors).toEqual([{ line: 2, message: 'missing closing " quote' }]);
       expect(fill('"oops [name=q] x').errors[0]!.message).toBe('missing closing " quote');

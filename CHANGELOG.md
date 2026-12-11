@@ -18,6 +18,10 @@
   and sidecar clips). The replay is skipped with a note, `replay skipped: the finish budget of 25000 ms ran out while
   it was being built`, and no video is left in the artifact dir. Running out earlier (reading frames, decisions) is
   still a truncation.
+- A sidecar `fill` selector may hold spaces inside brackets or parentheses without quoting it:
+  `fill [data-test="first name"] Ada` and `fill input:near(:text("First name")) Ada` take the whole selector. Before,
+  it ended at the first space (a quoted selector, `fill "[data-test='first name']" Ada`, already worked). A bracket
+  that never closes ends the selector at the first space, as before.
 
 ## 0.14.0
 

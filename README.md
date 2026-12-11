@@ -291,7 +291,7 @@ still refund-modal
 | --- | --- |
 | `goto <route key or path>` | load a page. A route key (`/manage/invoices/:id`) is filled through `routeParams`, then `routeParamsFile`, then `paramSources`; a concrete path (`/manage/invoices/1?tab=2`) is used as is. Must start with `/` |
 | `click <selector>` | click the first match once it is visible. The rest of the line is the selector, spaces included |
-| `fill <selector> <text...>` | fill an input. The selector is the first word (or a quoted string when it has spaces); the text is the rest of the line, or one quoted string. `""` is empty text |
+| `fill <selector> <text...>` | fill an input. The selector is the first word, where spaces inside `[...]` or `(...)` do not end it (`[data-test="a b"]`), or a quoted string; the text is the rest of the line, or one quoted string. `""` is empty text |
 | `press <key>` | press a key on the page (`Enter`, `Escape`, `Control+A`) |
 | `wait <selector \| ms>` | wait until the selector is visible, or sleep `ms` (1 to 30000, `wait 500` or `wait 500ms`) |
 | `still <name>` | settle the page and take a still. Names are letters, digits, `.`, `_`, `-`, unique in the file |

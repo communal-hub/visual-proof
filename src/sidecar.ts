@@ -179,8 +179,9 @@ export function parseSidecar(text: string, file: string): Sidecar {
 }
 
 /**
- * `<selector> <text...>`: the selector is the first whitespace-delimited word, or a quoted string when it
- * contains spaces; the text is the rest of the line, raw, or one quoted string (use `""` for empty text).
+ * `<selector> <text...>`: the selector is the first whitespace-delimited word (whitespace inside `[...]` or `(...)`
+ * does not end it), or a quoted string; the text is the rest of the line, raw, or one quoted string (use `""` for
+ * empty text).
  */
 function parseFill(rest: string): { selector: string; value: string } | { error: string } {
   const usage = 'fill needs a selector and text, e.g. fill [data-test=name] "Ada Lovelace" (use "" for empty text)';
@@ -205,8 +206,34 @@ function readWord(rest: string): { selector: string; rest: string } | { error: s
     if ('error' in quoted) return quoted;
     return { selector: quoted.value, rest: quoted.rest };
   }
-  const space = rest.search(/\s/);
+  const space = selectorEnd(rest);
   return space < 0 ? { selector: rest, rest: '' } : { selector: rest.slice(0, space), rest: rest.slice(space) };
+}
+
+/**
+ * Where an unquoted selector ends: the first whitespace outside `[...]` and `(...)` (and outside quotes within them),
+ * so `[data-test="a b"]` and `button:has-text("Save draft")` are one selector. Brackets that never close fall back
+ * to the first whitespace, as before. -1 when the selector is the whole text.
+ */
+function selectorEnd(text: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+    } else if (depth > 0 && (ch === '"' || ch === "'")) {
+      quote = ch;
+    } else if (ch === '[' || ch === '(') {
+      depth++;
+    } else if ((ch === ']' || ch === ')') && depth > 0) {
+      depth--;
+    } else if (depth === 0 && /\s/.test(ch)) {
+      return i;
+    }
+  }
+  return depth === 0 && quote === null ? -1 : text.search(/\s/);
 }
 
 const ESCAPES: Record<string, string> = { n: '\n', t: '\t', '\\': '\\', '"': '"', "'": "'" };
