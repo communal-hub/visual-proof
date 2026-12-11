@@ -687,9 +687,11 @@ yet. Exit codes: 0 every headline captured, 1 one could not be, 3 setup (no merg
 **Before the edits (v0.13).** `npx visual-proof before --claim` captures the screens the claim names (route lines,
 and the scenarios of `sidecar <name> / <still>` lines) instead of the headlines of the diff, so it works with an
 empty diff, before any commit. Write the claim, start it in the background, and code meanwhile: it is off the
-critical path. A screen that already has a before frame at the merge-base tree is not captured again (by `before
+critical path. A screen that already has a clean before frame at the merge-base tree is not captured again (by `before
 --claim` or by `before`; the merge-base does not move with your commits), and when all of them have one no server is
-started (`before /a at merge-base 1a2b3c4d: clean (captured earlier)`). Sidecars are replayed as committed; an
+started (`before /a at merge-base 1a2b3c4d: clean (captured earlier)`). A before frame that is not clean (an error, a
+blank page captured while the merge-base Vite was cold, a sidecar whose step failed) is taken again on the next run,
+so rerunning `before` is the way to retry it. Sidecars are replayed as committed; an
 uncommitted one is skipped with a note, or replayed as it is on disk with `--working-tree-sidecars`. A claim line
 that names neither a route nor a sidecar still is noted. Because it does not diff anything, it is also the way to
 capture before frames on a branch with no commits of its own yet.

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `before` reuses only clean before frames. A frame that is an error, blank (captured while the merge-base Vite was
+  cold) or loading, and a sidecar with any still that is not clean (a failed step), is captured again on the next run,
+  instead of being kept until its line was deleted from `before/index.jsonl` by hand.
+
 ## 0.14.0
 
 The replay video is about the change. It used to be the session: every frame the watcher captured, in the order
