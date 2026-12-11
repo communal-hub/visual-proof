@@ -22,6 +22,9 @@
   `fill [data-test="first name"] Ada` and `fill input:near(:text("First name")) Ada` take the whole selector. Before,
   it ended at the first space (a quoted selector, `fill "[data-test='first name']" Ada`, already worked). A bracket
   that never closes ends the selector at the first space, as before.
+- `finish` skips a screen file the branch deleted with a note (`src/pages/Old.vue was deleted on this branch: nothing
+  renders it, so there is no screen to prove; skipped`) instead of failing with `no route for src/pages/Old.vue`.
+  `classify` still flags a path that reaches no route, existing or not, since it is also asked about planned files.
 
 ## 0.14.0
 

@@ -387,6 +387,10 @@ async function gather(
   }
   for (const file of graphFailed ? [] : resolution.unmapped) {
     // (with no graph every file is unmapped; the graph failure above already says why)
+    if (!fs.existsSync(path.join(config.repoDir, file))) {
+      state.notes.push(`${file} was deleted on this branch: nothing renders it, so there is no screen to prove; skipped`);
+      continue;
+    }
     state.failures.push(`no route for ${file} (not reachable from routeFiles; add staticRoutes or ignoreScreenGlobs)`);
   }
 

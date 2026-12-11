@@ -786,8 +786,8 @@ carried one is noted (`/a carried forward from tree 1a2b3c4d: ...`) and listed a
 It never falls back to an earlier clean frame behind a newer one that is not clean.
 
 A changed screen file that maps to no route still fails `finish` (add `staticRoutes` or
-`ignoreScreenGlobs`), but the watcher now re-captures every route captured this session when one
-changes, exactly as for a backend change, so the other frames stay at HEAD. The diff anchor
+`ignoreScreenGlobs`); one the branch deleted is skipped with a note (nothing can render it). The watcher
+re-captures every route captured this session when an unmapped file changes, exactly as for a backend change, so the other frames stay at HEAD. The diff anchor
 (`anchor` in `status.json`, the commit `finish` diffs from when the base ref gives nothing) is kept
 in `anchors.json` keyed by repo root and branch: a restarted watcher on the same branch reuses the
 earliest anchor while it is still an ancestor of HEAD and less than 24 h old, otherwise it starts

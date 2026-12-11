@@ -275,6 +275,17 @@ describe('runFinish', () => {
     expect(fs.readFileSync(result.proofBlockPath, 'utf8')).toContain('- no route for src/orphan/Lonely.vue');
   });
 
+  it('skips a screen file the branch deleted with a note instead of failing for no route', async () => {
+    editAndCommit('src/pages/A.vue');
+    fs.rmSync(path.join(repo, 'src/pages/C.vue'));
+    commitAll(repo, 'delete C');
+    await frame('/a');
+    const result = await finish({ buildGraph: async () => graph({ 'src/pages/A.vue': ['/a'] }) });
+    expect(result.failures).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(result.notes).toContain('src/pages/C.vue was deleted on this branch: nothing renders it, so there is no screen to prove; skipped');
+  });
+
   it('fails a route whose params are unfilled with the params set command, the tiers tried and the advice', async () => {
     configure({ routeParams: {}, paramDiscovery: 'off' });
     editAndCommit('src/pages/B.vue');
