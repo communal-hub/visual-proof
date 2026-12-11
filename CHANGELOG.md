@@ -7,6 +7,12 @@
 - `before` reuses only clean before frames. A frame that is an error, blank (captured while the merge-base Vite was
   cold) or loading, and a sidecar with any still that is not clean (a failed step), is captured again on the next run,
   instead of being kept until its line was deleted from `before/index.jsonl` by hand.
+- The watcher no longer loses captures it gave up on. Routes and sidecars dropped after `giving up after repeated
+  changes`, and a batch refused for a stale freshness marker, are queued again by the next save (one that writes the
+  same bytes included) or the next claim request (`finish`, `ready --claim`). Before, saves with identical content
+  were ignored, so only a real edit brought them back.
+- A (re)started watcher counts the first save of each file the branch changed even when the bytes are the same, so
+  re-saving the changed files after a restart captures them again (the v0.13 content check had made such saves no-ops).
 
 ## 0.14.0
 

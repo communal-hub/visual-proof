@@ -803,7 +803,10 @@ as a whole. Kept frames are recorded at the tree after the capture (nothing they
 the dropped routes and scenarios are queued again (waiting on the HMR barrier for the screen files that changed), and
 the log says `kept N frame(s), discarded M: <why>; stale: /a (src/pages/A.vue)`. When this cannot be established (no
 import graph, git cannot compare the trees, a trigger that only counts events) the whole batch is discarded and
-re-queued as before. Either way a batch is re-queued at most twice (`giving up after repeated changes`).
+re-queued as before. Either way a batch is re-queued at most twice (`giving up after repeated changes`). What was
+given up on, and a batch refused for a stale freshness marker, is not dropped: the next save (even one that writes
+the same bytes) or the next claim request from `finish` or `ready --claim` queues it again, logged as
+`<why>: capturing again what was given up on (/a, ...)`.
 
 **Saves that change nothing (v0.13).** The watcher compares content, not events. It knows every watched file's git
 blob id from the tree it started at, and remembers the content of each file at its last event; a write that leaves
@@ -812,7 +815,10 @@ a file as it was (a `touch`, an amend or a pre-commit hook that rewrites the sam
 logged as `ignored: lang/en-CA.json written with the same content (nothing to capture)`. The content is read when the event is
 handled, so a save and its revert that both land before that are seen as no change, like the file as it ended up. A file the starting tree
 does not have (a gitignored one) counts on its first event and is remembered from then on. Files over 16 MB are not
-hashed and always count.
+hashed and always count. The files the branch changed (against `baseRef`, plus uncommitted ones) are left out of the
+starting content: a restarted watcher has lost what was pending, so the first save of each after it starts counts
+even with the same bytes, and a supervisor that re-saves the branch's changed files after a restart gets them
+captured again.
 
 **Sidecar edits (v0.13).** A sidecar file only ever makes its own run stale: a change during a capture that touched
 only sidecar files keeps every route frame even when there is no import graph, and a sidecar edit (or amend) replays

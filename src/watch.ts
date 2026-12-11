@@ -6,7 +6,7 @@ import picomatch from 'picomatch';
 import { Browser, type Capturer, type CaptureSignals, type CaptureTiming, type ScenarioPlan } from './browser.js';
 import type { Config } from './config.js';
 import { resolveAnchor } from './anchor.js';
-import { headCommit, treeBlobs, treeDiff, workingTreeHash } from './git.js';
+import { changedFiles, headCommit, treeBlobs, treeDiff, workingTreeHash } from './git.js';
 import { staleCheck, type FrameDependencies } from './carry.js';
 import { readClaimRequest, screenReady, type ClaimScreenState, type ClaimScreenStatus, type ClaimStatus } from './claim-status.js';
 import { classifier } from './globs.js';
@@ -155,6 +155,17 @@ type Tier = 'claim' | 'headline' | 'impact';
 /** One capture of a batch: a route, or a sidecar scenario run. */
 type Job = { tier: Tier; route: Target } | { tier: Tier; scenario: ScenarioJob };
 
+/** The retry maps that capture these jobs again. */
+function retryOf(jobs: Job[]): { retry: Map<string, Target>; retrySidecars: Map<string, Trigger> } {
+  const retry = new Map<string, Target>();
+  const retrySidecars = new Map<string, Trigger>();
+  for (const job of jobs) {
+    if ('route' in job) retry.set(job.route.path, job.route);
+    else retrySidecars.set(job.scenario.sidecar.file, job.scenario.trigger);
+  }
+  return { retry, retrySidecars };
+}
+
 function jobKey(job: Job): string {
   return 'route' in job ? job.route.path : `sidecar:${job.scenario.sidecar.file}`;
 }
@@ -271,6 +282,11 @@ class Watcher {
   private unchangedTimer: NodeJS.Timeout | null = null;
   /** Bumped by every claim-status refresh; a slower, older one must not overwrite a newer answer. */
   private claimSeq = 0;
+  /**
+   * Captures given up on (re-queued too often, or refused for a stale freshness marker): taken up again by the next
+   * save, even one that wrote the same bytes, and by the next claim request, so they are not lost until a real edit.
+   */
+  private givenUp: { screen: Set<string>; backend: Set<string>; sidecar: Set<string>; retry: Map<string, Target>; retrySidecars: Map<string, Trigger> } | null = null;
 
   private capturer: Capturer | null = null;
   private barrier: BarrierSource | null = null;
@@ -372,7 +388,7 @@ class Watcher {
         ignorePaths: [this.dirs.statusDir, this.dirs.scratchDir, this.dirs.artifactDir],
         debounceMs: this.opts.debounceMs,
         // v0.13: what every file held at start, so a save that writes the same bytes is not a change.
-        baseline: await treeBlobs(this.config.repoDir, startTree).catch(() => new Map<string, string>()),
+        baseline: await this.startBaseline(startTree),
         onUnchanged: (file) => this.onUnchanged(file),
         onEvent: () => this.onFileEvent(),
         onBatch: (batch) => this.enqueue(batch),
@@ -403,6 +419,18 @@ class Watcher {
     this.endWarmup();
     this.onClaimRequest(); // one made while starting
     void this.refreshClaimIdle();
+  }
+
+  /**
+   * The content baseline: every file's blob at the start tree, except the files this branch changed. A restarted
+   * watcher has lost the captures that were pending, and re-saving the changed files (as a supervisor does after a
+   * restart) is how they are redone, so the first save of each after start counts even with the same bytes.
+   */
+  private async startBaseline(tree: string): Promise<Map<string, string>> {
+    const blobs = await treeBlobs(this.config.repoDir, tree).catch(() => new Map<string, string>());
+    const changed = await changedFiles(this.config.repoDir, this.config.baseRef, { anchor: this.status.anchor }).catch(() => []);
+    for (const file of changed) blobs.delete(file);
+    return blobs;
   }
 
   private async resolveAnchor(): Promise<void> {
@@ -605,6 +633,12 @@ class Watcher {
   /** A save that left the file as it was: logged (a burst together), never captured. */
   private onUnchanged(file: string): void {
     if (this.stopping) return;
+    if (this.retryGivenUp(`${file} saved with the same content`)) {
+      this.newWork = true;
+      if (!this.warmingUp) this.running ??= this.drain();
+      this.refreshPending();
+      this.writeStatus();
+    }
     this.unchangedFiles.add(file);
     this.unchangedTimer ??= setTimeout(() => {
       this.unchangedTimer = null;
@@ -613,6 +647,28 @@ class Watcher {
       const listed = files.length > 5 ? `${files.slice(0, 5).join(', ')} and ${files.length - 5} more` : files.join(', ');
       this.log(`ignored: ${listed} written with the same content (nothing to capture)`);
     }, 500);
+  }
+
+  /** Keep captures that were given up on, to be taken up again by {@link retryGivenUp}. */
+  private giveUp(part: { screen?: Iterable<string>; backend?: Iterable<string>; sidecar?: Iterable<string>; retry?: Map<string, Target>; retrySidecars?: Map<string, Trigger> }): void {
+    const kept = (this.givenUp ??= { screen: new Set(), backend: new Set(), sidecar: new Set(), retry: new Map(), retrySidecars: new Map() });
+    for (const f of part.screen ?? []) kept.screen.add(f);
+    for (const f of part.backend ?? []) kept.backend.add(f);
+    for (const f of part.sidecar ?? []) kept.sidecar.add(f);
+    for (const [p, t] of part.retry ?? []) kept.retry.set(p, t);
+    for (const [f, t] of part.retrySidecars ?? []) kept.retrySidecars.set(f, t);
+  }
+
+  /** Queue the captures given up on, with a fresh re-queue budget; false when there are none. Does not start a drain. */
+  private retryGivenUp(why: string): boolean {
+    const kept = this.givenUp;
+    if (!kept || this.stopping) return false;
+    this.givenUp = null;
+    const count = kept.screen.size + kept.backend.size + kept.sidecar.size + kept.retry.size + kept.retrySidecars.size;
+    if (count === 0) return false;
+    this.log(`${why}: capturing again what was given up on (${[...kept.screen, ...kept.backend, ...kept.sidecar, ...kept.retry.keys(), ...kept.retrySidecars.keys()].join(', ')})`);
+    this.merge({ screen: kept.screen, backend: kept.backend, sidecar: kept.sidecar, retry: kept.retry, retrySidecars: kept.retrySidecars, startedAt: Date.now(), attempts: 0 });
+    return true;
   }
 
   /** Recompute `pending` / `pendingSince` from the queue; true when `pending` flipped. */
@@ -631,6 +687,7 @@ class Watcher {
       return;
     }
     this.newWork = true;
+    this.retryGivenUp('a save');
     this.merge({ screen: batch.screen, backend: batch.backend, sidecar: batch.sidecar ?? [], startedAt: batch.startedAt, attempts: 0 });
     if (!this.warmingUp) this.running ??= this.drain();
     this.refreshPending();
@@ -711,6 +768,7 @@ class Watcher {
       this.claimRefused(batch, STALE_MESSAGE);
       this.writeStatus();
       this.events.emit('refused', { reason: STALE_MESSAGE, marker, screen, backend });
+      this.giveUp({ screen, backend, sidecar, retry: batch.retry, retrySidecars: batch.retrySidecars });
       this.ackSessionParams(batch);
       done('refused');
       return;
@@ -867,6 +925,8 @@ class Watcher {
             }
             this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, retry, retrySidecars, retryWait: screen, startedAt: Date.now(), attempts: batch.attempts + 1 });
             requeued = true;
+          } else {
+            this.giveUp(retryOf(rounds.slice(index).flat()));
           }
           if (kept.length > 0) done('captured', kept);
           else done('discarded', [...dropped, ...outcome.routes]);
@@ -1086,16 +1146,18 @@ class Watcher {
         for (const clip of new Set(droppedEntries.map((c) => c.clip))) if (clip) this.timeline.dropClip(clip);
         droppedRoutes = droppedEntries.map((c) => c.target.path);
         this.events.emit('discarded', { routes: droppedRoutes, kept: keptRoutes, before, after, requeued: requeue, events: eventsDuring });
+        const retry = new Map<string, Target>();
+        const retrySidecars = new Map<string, Trigger>();
+        for (const entry of droppedEntries) {
+          if (entry.job) retrySidecars.set(entry.job.sidecar.file, entry.job.trigger);
+          else retry.set(entry.target.path, entry.target);
+        }
         if (requeue) {
-          const retry = new Map<string, Target>();
-          const retrySidecars = new Map<string, Trigger>();
-          for (const entry of droppedEntries) {
-            if (entry.job) retrySidecars.set(entry.job.sidecar.file, entry.job.trigger);
-            else retry.set(entry.target.path, entry.target);
-          }
           // Since the capture started, not before: the barrier must not credit a message for the save that began this batch.
           this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, retry, retrySidecars, retryWait: split.screenFiles, startedAt: captureStart, attempts: batch.attempts + 1 });
           requeued = true;
+        } else {
+          this.giveUp({ retry, retrySidecars });
         }
       }
     }
@@ -1898,6 +1960,7 @@ class Watcher {
     this.requestSeen = request.rev;
     this.log(`claim request from ${request.from}: capturing the claim screens${this.running ? ' before the rest of the running batch' : ''}`);
     this.newWork = true;
+    this.retryGivenUp(`claim request from ${request.from}`);
     this.merge({ screen: [], backend: [], sidecar: [], claim: true, requestRev: request.rev, startedAt: Date.now(), attempts: 0 });
     if (!this.warmingUp) this.running ??= this.drain();
     this.refreshPending();
