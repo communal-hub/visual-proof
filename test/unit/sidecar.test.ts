@@ -49,6 +49,20 @@ describe('parseSidecar', () => {
     ]);
   });
 
+  it('viewport takes a named size or a width and height, and refuses anything else', () => {
+    const s = parse('viewport phone\ngoto /\nstill narrow\nviewport 1024 768\nviewport 800x600\nstill wide');
+    expect(s.errors).toEqual([]);
+    expect(s.steps.filter((x) => x.verb === 'viewport')).toEqual([
+      { verb: 'viewport', line: 1, text: 'viewport phone', width: 375, height: 812 },
+      { verb: 'viewport', line: 4, text: 'viewport 1024 768', width: 1024, height: 768 },
+      { verb: 'viewport', line: 5, text: 'viewport 800x600', width: 800, height: 600 },
+    ]);
+    const bad = parse('viewport\nviewport watch\nviewport 100 100\nviewport 375\ngoto /\nstill s');
+    expect(bad.errors.map((e) => e.line)).toEqual([1, 2, 3, 4]);
+    expect(bad.errors[0]!.message).toContain('viewport phone');
+    expect(bad.errors[2]!.message).toContain('between 240 and 3840');
+  });
+
   it('skips blank lines and # comments, handles CRLF and a BOM, and keeps # inside a line (an id selector)', () => {
     const s = parse('﻿  # indented comment\r\n\r\ngoto /\r\n  click #submit  \r\nstill s\r\n');
     expect(s.errors).toEqual([]);
@@ -110,7 +124,7 @@ describe('parseSidecar', () => {
 
     it('unknown verb', () => {
       expect(errors('goto /\nclik [x]')).toEqual([
-        { line: 2, message: 'unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login)' },
+        { line: 2, message: 'unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login, viewport)' },
       ]);
       expect(errors('Click [x]')[0]!.message).toContain('unknown verb "Click"');
     });

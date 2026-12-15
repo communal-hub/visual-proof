@@ -95,7 +95,7 @@ describe('trySidecar', () => {
     write(repo, SC, 'goto /a\nclik [data-test=x]\nstill s\n');
     const result = await trySidecar(config, SC, { dirs, launch });
     expect(plans).toHaveLength(0);
-    expect(result).toMatchObject({ ok: false, errors: [`${SC}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login)`] });
+    expect(result).toMatchObject({ ok: false, errors: [`${SC}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login, viewport)`] });
   });
 
   it('a goto nothing fills fails at that line, with how to fill it', async () => {

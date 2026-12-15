@@ -296,6 +296,7 @@ still refund-modal
 | `wait <selector \| ms>` | wait until the selector is visible, or sleep `ms` (1 to 30000, `wait 500` or `wait 500ms`) |
 | `still <name>` | settle the page and take a still. Names are letters, digits, `.`, `_`, `-`, unique in the file |
 | `login <role>` | switch the session to that role's login email (`roles` in the config; `default` is `login.email`). A fresh session: cookies are cleared first |
+| `viewport <phone \| tablet \| width height>` | resize the page for the steps after it: `phone` is 375 by 812, `tablet` 768 by 1024, or give a width and height (240 to 3840, `viewport 414 896`). Stills are as wide as the viewport. The next scenario starts at the configured size again. A scenario with a `viewport` step gets stills but no motion clip, since a clip has one size |
 
 Nothing else. Blank lines and lines starting with `#` are skipped (a `#` later in a line belongs to the line:
 `click #submit` is an id selector). Quotes use `"..."` or `'...'` with the escapes `\\ \" \' \n \t`. A scenario

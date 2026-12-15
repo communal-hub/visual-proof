@@ -728,7 +728,7 @@ export class Browser implements Capturer {
     }
 
     let error: string | undefined;
-    const { width } = this.config.viewport;
+    const { width } = page.viewportSize() ?? this.config.viewport;
     const masks = await this.maskLocators(page, url);
     if (layout) layout.masked = masks.count;
     const png = await page
@@ -801,7 +801,8 @@ export class Browser implements Capturer {
     const watched = await this.openPage(context);
     const { page } = watched;
     let recorder: ScreenRecorder | undefined;
-    if (plan.record) {
+    // A clip has one size; a scenario that changes the viewport gets stills only.
+    if (plan.record && !plan.steps.some((step) => step.verb === 'viewport')) {
       recorder = new ScreenRecorder(plan.record.dir, plan.name, this.config.viewport, (m) => this.log(m));
       try {
         // The recording should show the app's own transitions; stills disable animations themselves.
@@ -938,6 +939,15 @@ export class Browser implements Capturer {
         }
         const target = await this.findTarget(page, step.selector!, timeout());
         return typeof target === 'string' ? target : null;
+      }
+
+      case 'viewport': {
+        try {
+          await page.setViewportSize({ width: step.width, height: step.height });
+        } catch (err) {
+          return `viewport failed: ${firstLine(err)}`;
+        }
+        return null;
       }
 
       case 'login': {
@@ -1183,7 +1193,7 @@ export class Browser implements Capturer {
       await settle(page);
       fullHeight = await page.evaluate(MEASURE_SCRIPT).then(Number, () => fullHeight);
     }
-    const height = Math.min(Math.max(fullHeight, this.config.viewport.height), maxCaptureHeight);
+    const height = Math.min(Math.max(fullHeight, (page.viewportSize() ?? this.config.viewport).height), maxCaptureHeight);
     const capped = fullHeight > maxCaptureHeight;
     if (prepared.grew) {
       this.log(`capture ${url}: expanded scroll container ${prepared.container} to ${fullHeight}px`);

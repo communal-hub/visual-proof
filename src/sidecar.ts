@@ -23,7 +23,7 @@ import { globBase } from './trigger/fs-watch.js';
  * line: `click #submit` is a selector). One file is one scenario, named by its filename.
  */
 
-export const SIDECAR_VERBS = ['goto', 'click', 'fill', 'press', 'wait', 'still', 'login'] as const;
+export const SIDECAR_VERBS = ['goto', 'click', 'fill', 'press', 'wait', 'still', 'login', 'viewport'] as const;
 export type SidecarVerb = (typeof SIDECAR_VERBS)[number];
 
 interface StepBase {
@@ -40,7 +40,8 @@ export type SidecarStep =
   | (StepBase & { verb: 'press'; key: string })
   | (StepBase & { verb: 'wait'; selector?: string; ms?: number })
   | (StepBase & { verb: 'still'; name: string })
-  | (StepBase & { verb: 'login'; role: string });
+  | (StepBase & { verb: 'login'; role: string })
+  | (StepBase & { verb: 'viewport'; width: number; height: number });
 
 export interface SidecarError {
   /** 1-based line, or 0 for a problem with the file as a whole. */
@@ -58,6 +59,14 @@ export interface Sidecar {
   stills: string[];
   errors: SidecarError[];
 }
+
+/** Named sizes for `viewport <name>`. */
+export const VIEWPORT_SIZES: Record<string, { width: number; height: number }> = {
+  phone: { width: 375, height: 812 },
+  tablet: { width: 768, height: 1024 },
+};
+export const MIN_VIEWPORT = 240;
+export const MAX_VIEWPORT = 3840;
 
 /** Longest single `wait <ms>`. */
 export const MAX_WAIT_MS = 30_000;
@@ -162,6 +171,19 @@ export function parseSidecar(text: string, file: string): Sidecar {
         if (rest === '') return fail('login needs a role, e.g. login finance');
         if (!ROLE_NAME.test(rest)) return fail(`login takes one role name, got ${JSON.stringify(rest)}`);
         steps.push({ ...base, verb, role: rest });
+        return;
+      }
+      case 'viewport': {
+        const names = Object.keys(VIEWPORT_SIZES).join(', ');
+        const named = VIEWPORT_SIZES[rest];
+        const size = /^(\d+)(?:\s+|x)(\d+)$/.exec(rest);
+        if (!named && !size) return fail(`viewport needs a name (${names}) or a width and height, e.g. viewport phone or viewport 375 812`);
+        const width = named ? named.width : Number(size![1]);
+        const height = named ? named.height : Number(size![2]);
+        if ([width, height].some((n) => n < MIN_VIEWPORT || n > MAX_VIEWPORT)) {
+          return fail(`viewport width and height must be between ${MIN_VIEWPORT} and ${MAX_VIEWPORT}, got ${width} ${height}`);
+        }
+        steps.push({ ...base, verb, width, height });
         return;
       }
       default:

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Features
+
+- Sidecar verb `viewport <phone | tablet | width height>`: resizes the page for the steps after it, so a scenario can
+  take a phone-width still (`viewport phone`, 375 by 812) without a hand-written Playwright script. Stills are as wide
+  as the viewport; the next scenario starts at the configured size. A scenario with a `viewport` step gets stills and
+  no motion clip.
+
 ### Fixes
 
 - `before` reuses only clean before frames. A frame that is an error, blank (captured while the merge-base Vite was
