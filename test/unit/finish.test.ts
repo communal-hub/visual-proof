@@ -1310,7 +1310,7 @@ describe('sidecar scenarios in finish', () => {
     scenario('goto /a\nclik [x]\nstill s\n');
     commitAll(repo, 'add sidecar');
     const result = await finishSc();
-    expect(result.failures).toEqual([`sidecar ${SC}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login)`]);
+    expect(result.failures).toEqual([`sidecar ${SC}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login, viewport)`]);
     expect(result.routes).toEqual([]);
   });
 
