@@ -13,6 +13,10 @@
 
 ### Faster
 
+- Fast time, on by default (`pace: "fast"`): the page's clock jumps over timers, fixed `wait`s, quiet windows and
+  animations while requests take their real time. Anything not clean is run again at real pace, and waits after a write
+  are real. Eight claimed 20-step scenarios on the fixture app: 6.2 to 7.0 s instead of 98.6 s, same stills.
+- Scenarios run side by side, each in its own session. One that writes to the backend runs alone.
 - Claimed screens are captured before the rest of a batch is worked out, side by side, and every frame is recorded as
   soon as its round ends. Each claimed scenario is its own round, so one finished scenario no longer waits for the next.
 - `finish` lists the headlines it is missing in its request to the watcher and stops waiting once none of them can still

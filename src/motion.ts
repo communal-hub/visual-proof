@@ -242,6 +242,8 @@ function shift(pauses: Pause[], until: Pause): number {
 const RESUME_MARGIN_MS = 60;
 /** Screencast frames closer together than this are thinned (a 30 fps cap keeps the clip small). */
 const MIN_FRAME_GAP_MS = 33;
+/** The same in fast time (v0.16), where a few quick pictures stand for a whole glide and the clip rests on each. */
+export const FAST_FRAME_GAP_MS = 12;
 
 interface Captured {
   file: string;
@@ -269,6 +271,7 @@ export class ScreenRecorder {
     private readonly name: string,
     private readonly viewport: { width: number; height: number },
     private readonly log: (message: string) => void = () => {},
+    private readonly minFrameGapMs = MIN_FRAME_GAP_MS,
   ) {}
 
   get started(): boolean {
@@ -380,7 +383,7 @@ export class ScreenRecorder {
     if (this.pausedAt !== null && wall >= this.pausedAt) return;
     // A full-page screenshot resizes the view; any frame of another size is from one.
     if (Math.round(frame.metadata.deviceWidth) !== this.viewport.width || Math.round(frame.metadata.deviceHeight) !== this.viewport.height) return;
-    if (wall - this.lastWall < MIN_FRAME_GAP_MS) {
+    if (wall - this.lastWall < this.minFrameGapMs) {
       // Thin to the cap, but keep the newest picture: replace the previous frame's file in place.
       const previous = this.frames.at(-1);
       if (previous) this.write(previous.file, frame.data);

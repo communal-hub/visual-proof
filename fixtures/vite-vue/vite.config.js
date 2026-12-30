@@ -96,6 +96,19 @@ function fixtureBackend() {
           const team = club.teams.find((t) => String(t.id) === teams[2])
           return team ? send(res, 200, { ...team, club: club.name }) : send(res, 404, { error: 'not found' })
         }
+        // v0.16: the wizard's endpoints answer as slowly as a real backend does.
+        const slow = /^\/api\/slow\/(places|slots|people|total)$/.exec(pathname)
+        if (req.method === 'GET' && slow) {
+          await new Promise((resolve) => setTimeout(resolve, 250))
+          const day = Number(url.searchParams.get('day')) || 0
+          const body = {
+            places: ['Riverside Hall', 'Riverside Kitchen', 'Council Room'],
+            slots: [9, 11, 14, 16].map((h) => `${h + (day % 2)}:00`),
+            people: ['Riley Admin', 'Riley Member'].filter((n) => n.toLowerCase().includes((url.searchParams.get('q') ?? '').toLowerCase())),
+            total: { total: '$240.00' },
+          }
+          return send(res, 200, body[slow[1]])
+        }
         const one = /^\/api\/invoices\/([^/]+)$/.exec(pathname)
         if (req.method === 'GET' && one) {
           const invoice = readData().invoices.find((i) => String(i.id) === one[1])

@@ -188,14 +188,18 @@ function jobKey(job: Job): string {
 const IMPACT_ROUND = 16;
 
 /**
- * The rounds a batch's jobs are captured in: the routes of a tier side by side, every scenario by itself. A round's
- * frames are recorded when it ends, so a finished screen never waits for the next scenario (v0.15).
+ * The rounds a batch's jobs are captured in: the routes of a tier side by side, then as many scenarios at once as
+ * `size` allows (v0.16). One that is known to write to the backend (`solo`) is a round by itself. A round's frames are
+ * recorded when it ends, so a finished screen never waits for the scenarios after it (v0.15).
  */
-function toRounds(jobs: Job[]): Job[][] {
+function toRounds(jobs: Job[], size: number, solo: (file: string) => boolean): Job[][] {
+  const alone = (job: Job): boolean => 'scenario' in job && solo(job.scenario.sidecar.file);
   const rounds: Job[][] = [];
   for (const job of jobs) {
     const round = rounds.at(-1);
-    const joins = round && 'route' in job && 'route' in round[0]! && round[0]!.tier === job.tier && (job.tier !== 'impact' || round.length < IMPACT_ROUND);
+    const first = round?.[0];
+    const full = 'route' in job ? (job.tier === 'impact' ? IMPACT_ROUND : Infinity) : size;
+    const joins = round && first && 'route' in job === 'route' in first && first.tier === job.tier && round.length < full && !alone(job) && !alone(first);
     if (joins) round.push(job);
     else rounds.push([job]);
   }
@@ -335,6 +339,9 @@ class Watcher {
    * save, even one that wrote the same bytes, and by the next claim request, so they are not lost until a real edit.
    */
   private givenUp: { screen: Set<string>; backend: Set<string>; sidecar: Set<string>; retry: Map<string, Target>; retrySidecars: Map<string, Trigger> } | null = null;
+
+  /** v0.16: sidecar files whose scenario wrote to the backend when it last ran; they never run beside another. */
+  private readonly writers = new Set<string>();
 
   private capturer: Capturer | null = null;
   private barrier: BarrierSource | null = null;
@@ -931,7 +938,7 @@ class Watcher {
 
       /** Capture a part's jobs round by round; false when the batch is over (stopping, or the rest was put off). */
       const run = async (jobs: Job[], lastPart: boolean): Promise<boolean> => {
-        const rounds = toRounds(jobs);
+        const rounds = toRounds(jobs, this.config.focus.impactConcurrency, (file) => this.writers.has(file));
         for (const [index, round] of rounds.entries()) {
           const later = rounds.slice(index + 1).flat();
           const preemptible = round[0]!.tier !== 'claim';
@@ -1157,8 +1164,8 @@ class Watcher {
 
   /**
    * Capture one round of a batch, then hash the tree and keep the frames the changes made meanwhile cannot reach. Routes
-   * run `focus.impactConcurrency` at a time; a scenario is a round of its own (`login <role>` switches the shared
-   * session). A preemptible round (everything not asked for by name) starts nothing more once new work is queued (a save,
+   * and scenarios run `focus.impactConcurrency` at a time. Scenarios that ran beside one that wrote to the backend run
+   * again by themselves. A preemptible round (everything not asked for by name) starts nothing more once new work is queued (a save,
    * a claim request); any round leaves out the captures a new save made outdated. Both come back as `putOff`. Null when
    * the watcher is stopping.
    */
@@ -1195,7 +1202,9 @@ class Watcher {
         this.fail(new Error(`capture ${target.path} failed: ${(err as Error).message}`));
       }
     };
-    const runScenario = async (job: ScenarioJob, tier: Tier): Promise<void> => {
+    const wrote = new Set<Job>();
+    const runScenario = async (whole: Extract<Job, { scenario: ScenarioJob }>): Promise<void> => {
+      const { scenario: job, tier } = whole;
       const file = job.sidecar.file;
       if (!this.capturer!.runScenario) {
         this.log(`sidecar ${file} skipped: this capturer cannot run scenarios`);
@@ -1209,9 +1218,13 @@ class Watcher {
       if (recording) plan.record = { dir: recording.dir, holdMs: Math.round(this.config.replay.secondsPerFrame * 1000) };
       try {
         const result = await this.capturer!.runScenario(plan);
+        if (result.wrote) {
+          wrote.add(whole);
+          this.writers.add(file);
+        }
         if (result.overtaken) {
           if (recording) this.timeline.dropClip(recording.clip);
-          putOff.push({ tier, scenario: job });
+          putOff.push(whole);
           this.log(`sidecar ${file}: stopped after ${result.ms} ms, new work came in`);
           return;
         }
@@ -1251,11 +1264,23 @@ class Watcher {
         return;
       }
       if ('route' in job) await runRoute(job.route);
-      else await runScenario(job.scenario, job.tier);
+      else await runScenario(job);
       if (!putOff.includes(job)) this.jobDone(job);
     };
-    putOff.push(...(await runPool(jobs, 'route' in jobs[0]! ? this.config.focus.impactConcurrency : 1, run, halt)));
+    putOff.push(...(await runPool(jobs, this.config.focus.impactConcurrency, run, halt)));
     if (this.stopping) return null;
+    if (wrote.size > 0 && jobs.length > 1) {
+      // What one of them wrote may show in the others, so those count for nothing. The one writer stands: nobody wrote beside it.
+      const again = jobs.filter((job) => !putOff.includes(job) && !(wrote.size === 1 && wrote.has(job)));
+      const files = new Set(again.map((job) => ('scenario' in job ? job.scenario.sidecar.file : '')));
+      const voided = captured.filter((c) => c.job && files.has(c.job.sidecar.file));
+      for (const clip of new Set(voided.map((c) => c.clip))) if (clip) this.timeline.dropClip(clip);
+      captured.splice(0, captured.length, ...captured.filter((c) => !voided.includes(c)));
+      ranScenarios.splice(0, ranScenarios.length, ...ranScenarios.filter((file) => !files.has(file)));
+      this.log(`sidecars: ${[...wrote].map((job) => jobKey(job).slice(8)).join(', ')} wrote to the backend; running ${again.length} that ran beside it again, one at a time`);
+      putOff.push(...(await runPool(again, 1, run, halt)));
+      if (this.stopping) return null;
+    }
 
     ctx.mark('captures');
     // Events from here on may be about the tree hashed next; the next round counts them as its own too.

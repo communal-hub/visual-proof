@@ -2348,6 +2348,38 @@ describe('claimed captures first, one at a time (v0.15)', () => {
     expect(ran).toEqual(['one']);
   });
 
+  it('runs claimed scenarios side by side, and those beside a writer again, alone, from then on (v0.16)', async () => {
+    for (const name of ['one', 'two', 'three']) sidecar(name, 'goto /r1\nstill a\n');
+    claim('- sidecar one / a: x\n- sidecar two / a: y\n- sidecar three / a: z\n');
+    let now = 0;
+    const ran: string[] = [];
+    const beside: Record<string, number> = {};
+    capturer.runScenario = async (plan) => {
+      ran.push(plan.name);
+      now++;
+      await new Promise((r) => setTimeout(r, 20));
+      beside[plan.name] = now;
+      await new Promise((r) => setTimeout(r, 5));
+      now--;
+      return { stills: [{ ...still('a'), png: Buffer.from(`${plan.name} ${ran.length}`) }], ms: 1, ...(plan.name === 'two' ? { wrote: true } : {}) };
+    };
+    await go({ impactConcurrency: 3 });
+    pushBatch({ screen: ['src/pages/R1.vue'] });
+    await nextBatch();
+    // The writer had no other writer beside it, so its run stands; the two others may show what it wrote.
+    expect([...ran.slice(0, 3)].sort()).toEqual(['one', 'three', 'two']);
+    expect([...ran.slice(3)].sort()).toEqual(['one', 'three']);
+    expect([beside.one, beside.three]).toEqual([1, 1]);
+    expect(timeline().list().filter((f) => f.route.startsWith('sidecar:'))).toHaveLength(3);
+    expect(logText()).toContain('two.vp wrote to the backend; running 2 that ran beside it again, one at a time');
+
+    ran.length = 0;
+    pushBatch({ screen: ['src/pages/R1.vue'] });
+    await nextBatch(2);
+    expect(ran).toHaveLength(3);
+    expect(beside.two).toBe(1);
+  });
+
   it('a recaptured headline stays a headline', async () => {
     await go();
     pushBatch({ screen: ['src/pages/R1.vue'] });

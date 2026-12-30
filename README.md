@@ -77,6 +77,7 @@ Only `appUrl` is required.
 | `hideSelectorsReplace` | `false` | `true`: `hideSelectors` replaces the defaults instead of extending them |
 | `renderCheck` | `"fail"` | `fail`, `warn` or `off`: whether a changed `.vue` file must have rendered; see below |
 | `settle` | `{ "networkIdleMs": 250, "maxWaitMs": 5000 }` | when a page counts as loaded: no request in flight for `networkIdleMs`, waiting at most `maxWaitMs`; see "Settle and latency" |
+| `pace` | `"fast"` | `fast` skips the page's own waiting (timers, fixed waits, animations) and falls back to `real` when the result is not clean; `real` always waits; see "Fast time" |
 | `fixedTime` | none (time is not frozen) | ISO timestamp the page clock is frozen at; see "Flake controls" |
 | `maskSelectors` | `[]` | Playwright selectors covered by a solid box in stills |
 | `blockHosts` | analytics and trackers, see below | hostname globs the browser cannot reach (replaces the default list; `[]` blocks nothing) |
@@ -617,7 +618,7 @@ rest of the batch is even worked out (v0.15): route pruning and filling other ro
 routes, changed sidecars), then the impact routes and the scenarios replayed for them, at most `focus.maxScenarios` (default 3)
 of those per batch, without a recording: a shared component can reach more than a hundred scenarios of many seconds
 each. Routes run `focus.impactConcurrency` at a time (default: half the machine's cores, 1 to 4) as pages of one
-browser context; a scenario never runs next to another capture (`login <role>` switches the shared session).
+browser context; scenarios run as many at a time, each in its own session (v0.16), and never next to a route.
 
 **Preemption.** What the claim does not name stops between captures as soon as new work is queued (a save, a claim that names a
 new screen, a claim request). What it did not start goes to the next batch, which captures its own claim screens
@@ -685,6 +686,27 @@ that match nothing are a note. A route that redirected is marked with where it e
 an error whatever the login type. Console errors that the merge-base frame of the same headline logged too are a note,
 not a failure (it needs a before frame, and nothing else may be wrong with the page). Changed files that routes import
 but `screenGlobs` leaves out are named in a note, since nothing was captured for them.
+
+## Fast time (v0.16)
+
+A scenario spends most of its time waiting for clocks rather than for work: `wait 1000` steps, a quiet window after every
+action, debounces, transitions. With `pace: "fast"` (the default) the page's clock jumps to its next timer instead. One
+save under eight claimed 20-step scenarios on the fixture app (`test/integration/scenario-bench.test.ts`, 10-core
+machine) took 6.2 to 7.0 s instead of 98.6 s, with byte-identical stills.
+
+- **Nothing real is skipped.** Every step runs, against the real backend. Time never jumps while a request is in flight.
+- **A result that is not clean is not believed.** A failed step, an error, a spinner or a blank page in fast time is run
+  again at real pace, and that result counts. If the fast run had written to the backend, that write happens twice
+  this once; from then on the scenario goes straight to real pace until the watcher restarts.
+- **After a write, waits are real.** When a click, fill or key press sends anything but GET, HEAD or OPTIONS, the
+  `wait <ms>` steps before the next action take their full time: they may be for a queued job.
+- **Scenarios run side by side**, `focus.impactConcurrency` at a time, each with its own session. One that wrote to the
+  backend runs by itself from then on, and those that ran beside it run again.
+- Clips are recorded in the same run: the time skipped is shown as a rest, and the cursor takes fewer steps.
+
+What it cannot see: a result that arrives by itself without a request (a WebSocket push, a worker) and looks clean before
+it does. Name what to wait for (`wait .selector`), which waits up to the step timeout in page time only, or set
+`pace: "real"`. `fixedTime` also turns it off, since a debounce that compares times never fires while the clock stands still.
 
 ## Before / after (v0.11)
 

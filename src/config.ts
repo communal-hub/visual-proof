@@ -43,6 +43,7 @@ export const DEFAULT_BLOCK_HOSTS: readonly string[] = [
   '*.sentry.io',
 ];
 
+export type Pace = 'fast' | 'real';
 export type RenderCheckMode = 'fail' | 'warn' | 'off';
 
 /** How a route with params that no earlier tier fills gets an id (v0.8): from the links of its parent page, or not at all. */
@@ -165,6 +166,11 @@ export interface Config {
   allowHosts: string[];
   /** When a page counts as settled: no network for `networkIdleMs`, waiting at most `maxWaitMs`. */
   settle: { networkIdleMs: number; maxWaitMs: number };
+  /**
+   * v0.16: `fast` (default) skips the page's own waiting (timers, fixed waits, animations) in captures and scenarios,
+   * and does it again at `real` pace when anything about the result is not clean. `real` always waits.
+   */
+  pace: Pace;
   maxFrames: number;
   /**
    * What `finish` has for its own work: reading frames, model decisions and the replay video. Waiting for the watcher
@@ -336,6 +342,7 @@ export function parseConfig(
       networkIdleMs: settle?.posInt('networkIdleMs') ?? DEFAULT_NETWORK_IDLE_MS,
       maxWaitMs: settle?.posInt('maxWaitMs') ?? DEFAULT_SETTLE_MAX_WAIT_MS,
     },
+    pace: parsePace(v.string('pace'), errors),
     maxFrames: v.posInt('maxFrames') ?? 200,
     finishBudgetMs: v.posInt('finishBudgetMs') ?? DEFAULT_FINISH_BUDGET_MS,
     finishWaitMs: v.nonNegInt('finishWaitMs') ?? DEFAULT_FINISH_WAIT_MS,
@@ -552,6 +559,12 @@ function parseBackendScope(value: string | undefined, errors: string[]): Backend
   if (value === 'session' || value === 'claim') return value;
   errors.push(`"backendScope" must be "session" or "claim", got ${JSON.stringify(value)}`);
   return 'session';
+}
+
+function parsePace(value: string | undefined, errors: string[]): Pace {
+  if (value === undefined || value === 'fast' || value === 'real') return value ?? 'fast';
+  errors.push(`"pace" must be "fast" or "real", got ${JSON.stringify(value)}`);
+  return 'fast';
 }
 
 function parseRenderCheck(value: string | undefined, errors: string[]): RenderCheckMode {
