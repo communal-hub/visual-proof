@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { buildImportGraph, type ImportGraph } from '../../src/resolve/import-graph.js';
+import { buildImportGraph, importersOf, type ImportGraph } from '../../src/resolve/import-graph.js';
 import { tmpDir, write } from './helpers.js';
 
 let root: string;
@@ -98,6 +98,13 @@ export default [
       layouts: ['src/layouts/AdminLayout.vue'],
       dynamic: false,
     });
+  });
+
+  it('importersOf follows importers, through cycles, and ends on a graph that has none', async () => {
+    const graph = await build();
+    expect([...importersOf(graph, 'src/composables/api.js')].sort()).toEqual(expect.arrayContaining(['src/composables/useInvoice.ts', 'src/pages/Invoice.vue']));
+    expect([...importersOf(graph, 'src/components/Deep.vue')]).toEqual(expect.arrayContaining(['src/components/Shared.vue', 'src/pages/Home.vue']));
+    expect(importersOf({ fileToRoutes: new Map(), routes: [], unresolved: [] }, 'x.ts').size).toBe(0);
   });
 
   it('ignores commented-out routes and redirect-only routes', async () => {

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import picomatch from 'picomatch';
 import { CONFIG_FILE_NAME, ConfigError, loadConfig, type Config } from './config.js';
 import { EXIT } from './exit.js';
-import { changeSet, headFiles, headTree, isGitRepo, showAtHead, workingTreeHash } from './git.js';
+import { changeSet, headFiles, headTree, ignoredFiles, isGitRepo, showManyAtHead, workingTreeHash } from './git.js';
 import { classifier } from './globs.js';
 import { ensureDirs, resolveDirs, statusFiles, type Dirs } from './paths.js';
 import { buildImportGraph, type ImportGraph } from './resolve/import-graph.js';
@@ -11,15 +12,18 @@ import { buildReplay, type ReplayResult, type ReplayScreen } from './replay.js';
 import { concretePath, resolveRoutes } from './resolve/routes.js';
 import {
   FAILED_STILL,
+  findSidecarFiles,
   formatSidecarError,
   isSidecarRoute,
+  loadSidecar,
   parseSidecar,
+  gotoRouteKeys,
   scenarioRouteKeys,
   sidecarRoute,
   validateSidecar,
 } from './sidecar.js';
 import { readStatusFile, watcherPid, writeFileAtomic, type Status } from './status.js';
-import { outstanding, requestClaimCapture } from './claim-status.js';
+import { outstanding, requestClaimCapture, type ClaimStatus } from './claim-status.js';
 import { describeError } from './text.js';
 import { Timeline, type Frame, type ParamsFrom } from './timeline.js';
 import type { FrameStatus } from './triage.js';
@@ -42,7 +46,7 @@ import { DecisionRuntime } from './decisions/runtime.js';
 import { explainUnfilled, loadLayeredParams, seedCandidates, unfilledMessage, type LayeredParams, type SeedCandidate, type UnfilledRoute } from './resolve/param-tiers.js';
 import { hasParams } from './resolve/route-pattern.js';
 // Focus and before/after (v0.11): which routes are headlines, and the merge-base frames shown beside them.
-import { normalizeScreen, parseExpectations, scenarioHash, selectHeadlines, type HeadlineReason } from './focus.js';
+import { normalizeScreen, parseExpectations, screenLabels, selectHeadlines, type HeadlineReason } from './focus.js';
 import type { CompareCheck } from './decisions/compare.js';
 
 export { parseExpectations };
@@ -102,6 +106,8 @@ export interface RouteProof {
   role?: 'headline' | 'impact';
   /** v0.11, headlines only: why the route is one. */
   headlineReason?: HeadlineReason;
+  /** v0.15: the path the page redirected to: the still shows that page. */
+  redirectedTo?: string;
   /** v0.11, headlines only: the frame captured with the frontend at the merge-base (`visual-proof before`). */
   before?: BeforeProof;
 }
@@ -327,8 +333,17 @@ async function gather(
   const { isScreen, isBackend, isSidecar } = classifier(config);
   const screenFiles = changed.filter((f) => isScreen(f));
   const backendFiles = changed.filter((f) => !isScreen(f) && isBackend(f));
-  if (screenFiles.length === 0 && backendFiles.length === 0 && !changed.some((f) => isSidecar(f))) {
+  const claimScreens = [...parseExpectations(state.claimText).keys()];
+  // A gitignored scenario (v0.15) never shows in the diff, so the claim naming one is what says there is something to prove.
+  const local = await ignoredFiles(config.repoDir, findSidecarFiles(config.repoDir, config.sidecars));
+  const claimedLocal = claimedSidecars(config, local, claimScreens);
+  if (state.closed) return;
+  if (screenFiles.length === 0 && backendFiles.length === 0 && !changed.some((f) => isSidecar(f)) && (changed.length === 0 || claimedLocal.size === 0)) {
     state.noScreenChanges = true;
+    if (changed.some((f) => LOOKS_LIKE_SOURCE.test(f))) {
+      const graph = await (opts.buildGraph ?? ((c: Config) => buildImportGraph(c)))(config).catch(() => EMPTY_GRAPH);
+      if (!state.closed) noteUnwatched(config, state, changed, graph);
+    }
     return;
   }
 
@@ -341,6 +356,8 @@ async function gather(
     state.failures.push(`could not build the route graph: ${(err as Error).message.split('\n')[0]}`);
   }
   if (state.closed) return;
+
+  noteUnwatched(config, state, changed, graph);
 
   const timeline = new Timeline(dirs.scratchDir, config.maxFrames);
   const expected = new Map<string, RouteProof>();
@@ -426,31 +443,48 @@ async function gather(
     }
   }
 
-  // Sidecar scenarios at HEAD that were touched, or visit a route that is expected anyway, each still of which is expected too.
+  // v0.15: a route the claim names is proved even when the diff does not lead to it.
+  if (!graphFailed) expectClaimedRoutes(config, state, claimScreens, graph, seed.params, expected, unfilledKeys);
+
+  // Sidecar scenarios at HEAD that were touched, or the claim names, or visit a route that is expected anyway, each still of which is expected
+  // too. A gitignored one (v0.15) is read from disk and has no diff to be touched in: it is expected when the claim names
+  // one of its stills or it visits an expected route, and counts as touched when it was saved in this watcher session.
   const knownKeys = new Set([...graph.routes.map((r) => r.path), ...Object.values(config.staticRoutes).flat(), ...expected.keys()]);
   const scenarios: ExpectedScenario[] = [];
   const sidecarStills: RouteProof[] = [];
   const scenarioHashes = new Map<string, string>();
-  for (const file of (await headFiles(config.repoDir)).filter((f) => isSidecar(f)).sort()) {
-    const text = await showAtHead(config.repoDir, file);
-    if (text === null) continue;
-    scenarioHashes.set(file, scenarioHash(text));
-    const sidecar = parseSidecar(text, file);
-    const touched = changed.includes(file);
+  const savedNow = new Set(
+    local.size > 0 && status?.sessionId ? timeline.list({ sessionId: status.sessionId }).flatMap((f) => (f.trigger === 'sidecar' && f.sourceFile ? [f.sourceFile] : [])) : [],
+  );
+  const touchedLocal: string[] = [];
+  const committed = config.sidecars.length > 0 ? (await headFiles(config.repoDir)).filter((f) => isSidecar(f)) : [];
+  const texts = await showManyAtHead(config.repoDir, committed);
+  if (state.closed) return;
+  const claimed = new Set(claimScreens.map(normalizeScreen));
+  for (const file of [...committed, ...local].sort()) {
+    const isLocal = local.has(file);
+    const text = texts.get(file);
+    if (!isLocal && text === undefined) continue;
+    const sidecar = text === undefined ? loadSidecar(config.repoDir, file) : parseSidecar(text, file);
+    scenarioHashes.set(file, sidecar.hash);
+    const named = claimedLocal.has(file) || stillsNamed(sidecar, claimed);
+    const touched = changed.includes(file) || named;
     const visits = scenarioRouteKeys(sidecar, knownKeys).filter((key) => expected.has(key));
     if (!touched && visits.length === 0) continue;
+    if (isLocal && savedNow.has(file)) touchedLocal.push(file);
     const errors = validateSidecar(sidecar, config);
     if (errors.length > 0) {
       for (const error of errors) state.failures.push(`sidecar ${formatSidecarError(file, error)}`);
       continue;
     }
     scenarios.push({ file, name: sidecar.name, stills: sidecar.stills, keys: scenarioRouteKeys(sidecar, knownKeys) });
-    state.notes.push(`sidecar ${file}: ${touched ? 'changed' : `visits ${visits.join(', ')}`}`);
+    state.notes.push(`sidecar ${file}: ${named ? 'named by the claim' : touched ? 'changed' : `visits ${visits.join(', ')}`}${isLocal ? ' (gitignored)' : ''}`);
     for (const still of sidecar.stills) {
       const route = sidecarRoute(file, still);
       sidecarStills.push({ route, routeKey: route, sourceFiles: [file], via: 'sidecar', reasons: [], scenario: { file, name: sidecar.name, still } });
     }
   }
+  noteUnmatchedClaims(state, claimScreens, [...expected.values(), ...sidecarStills, ...unfilledKeys]);
   if (expected.size === 0 && sidecarStills.length === 0 && unfilledKeys.length === 0 && state.failures.length === 0 && screenFiles.length === 0 && backendFiles.length === 0) {
     // Only sidecar files changed, and none of them exists at HEAD any more (deleted): nothing to prove.
     state.noScreenChanges = true;
@@ -458,12 +492,11 @@ async function gather(
   }
 
   // v0.11 focus: claim screens, changed pages and touched sidecars are headlines; every other route is impact.
-  const claimScreens = [...parseExpectations(state.claimText).keys()];
   const selection = selectHeadlines([...expected.values(), ...sidecarStills, ...unfilledKeys], {
     focus: config.focus,
     claimScreens,
     graph,
-    changed,
+    changed: [...changed, ...touchedLocal],
   });
   if (selection.fallback) {
     state.focusFallback = true;
@@ -497,6 +530,12 @@ async function gather(
   }
 
   state.expectedCount = list.length;
+  // The tree hash does not cover a gitignored scenario, so its frames count only while the file is the one they ran.
+  const outdated = (frame: Frame, file: string | undefined): boolean => file !== undefined && local.has(file) && frame.scenarioHash !== scenarioHashes.get(file);
+  const frameAtHead = (route: string, file?: string): Frame | undefined => {
+    const frame = timeline.latestAtTree(route, tree);
+    return frame && !outdated(frame, file) ? frame : undefined;
+  };
   const carrier = new Carrier({ config, graph: graphFailed ? null : graph, headTree: tree });
   const scenarioKeys = new Map(scenarios.map((sc) => [sc.file, sc.keys]));
   const carryTarget = (route: RouteProof) => (route.scenario ? { keys: scenarioKeys.get(route.scenario.file) ?? [], sidecarFile: route.scenario.file } : { keys: [route.routeKey] });
@@ -506,7 +545,9 @@ async function gather(
     tree,
     list,
     timeline,
-    changed,
+    changed: [...changed, ...scenarios.map((sc) => sc.file).filter((f) => local.has(f))],
+    local,
+    atHead: (route) => frameAtHead(route.route, route.scenario?.file) !== undefined,
     state,
     clock,
     waitMs: opts.waitMs ?? config.finishWaitMs,
@@ -515,7 +556,7 @@ async function gather(
     claimed: claimScreens.length > 0,
     carried: async (route) => {
       const older = timeline.latest(route.route);
-      return older !== undefined && (await carrier.check(older, carryTarget(route))).ok;
+      return older !== undefined && !outdated(older, route.scenario?.file) && (await carrier.check(older, carryTarget(route))).ok;
     },
   });
   if (state.closed) return;
@@ -534,13 +575,15 @@ async function gather(
       return;
     }
     state.routes.push(route);
-    let frame = timeline.latestAtTree(route.route, tree);
     const scenario = route.scenario;
+    let frame = frameAtHead(route.route, scenario?.file);
     let staleNote = '';
     if (!frame) {
       // The watcher only re-captures what a save affects: an earlier clean frame stands when nothing it depends on changed since.
       const older = timeline.latest(route.route);
-      if (older) {
+      if (older && outdated(older, scenario?.file)) {
+        staleNote = ' (the scenario changed since its last frame)';
+      } else if (older) {
         const carried = await carrier.check(older, carryTarget(route));
         if (state.closed) return;
         if (carried.ok) {
@@ -576,6 +619,10 @@ async function gather(
     route.reasons = frame.reasons;
     route.frameId = frame.id;
     route.sessionId = frame.sessionId;
+    if (frame.finalPath !== undefined) {
+      route.redirectedTo = frame.finalPath;
+      state.notes.push(`**${route.route} redirected to ${frame.finalPath}**: its still shows ${frame.finalPath}, not the page that was asked for`);
+    }
 
     const source = timeline.pngPath(frame);
     if (!fs.existsSync(source)) {
@@ -591,7 +638,10 @@ async function gather(
     route.artifact = target;
     if (base) attachBefore(route, base, beforeTimeline!, scenario ? scenarioHashes.get(scenario.file) : undefined, slug, used, dirs);
 
-    if (frame.status !== 'clean') {
+    if (sameErrorsBefore(frame, route.before)) {
+      state.notes.push(`${stillLabel(route)}: ${plural(frame.reasons.length, 'console error')}, all of them also logged at the merge-base, so not held against this change: ${clip(frame.reasons.join('; '))}`);
+      headlines.set(route, frame);
+    } else if (frame.status !== 'clean') {
       const why = frame.reasons.length > 0 ? `: ${frame.reasons.join('; ')}` : '';
       state.failures.push(`${scenario ? `sidecar ${scenario.file} still ${scenario.still}:` : route.route} final frame is ${frame.status}${why}`);
     } else {
@@ -603,7 +653,7 @@ async function gather(
   // A step that failed after the scenario's last `still` leaves a synthetic error frame; it only counts when it is
   // newer than the scenario's own stills at HEAD (a later, passing run replaces it).
   for (const scenario of scenarios) {
-    const failed = timeline.latestAtTree(sidecarRoute(scenario.file, FAILED_STILL), tree);
+    const failed = frameAtHead(sidecarRoute(scenario.file, FAILED_STILL), scenario.file);
     if (!failed) continue;
     const newest = Math.max(0, ...list.filter((r) => r.scenario?.file === scenario.file).map((r) => frameNumber(r.frameId)));
     if (frameNumber(failed.id) > newest) {
@@ -613,7 +663,7 @@ async function gather(
   }
 
   const cleanFrames = new Map(headlines);
-  if (impact) smokeImpact({ state, impact, impactList, timeline, tree, screenFiles, cleanFrames, base, beforeTimeline, backendScope: config.backendScope });
+  if (impact) smokeImpact({ state, impact, impactList, frameAtHead, screenFiles, cleanFrames, base, beforeTimeline, backendScope: config.backendScope });
   if (base && config.before.mode !== 'off') checkBefore(config, state, list, base);
 
   noteProvenance(state, list);
@@ -657,8 +707,8 @@ interface SmokeContext {
   state: State;
   impact: ImpactSummary;
   impactList: RouteProof[];
-  timeline: Timeline;
-  tree: string;
+  /** A route's frame at HEAD's tree (for a gitignored scenario, one of its current text). */
+  frameAtHead: (route: string, file?: string) => Frame | undefined;
   screenFiles: string[];
   /** Clean frames by route, for the render check; impact routes are added here. */
   cleanFrames: Map<RouteProof, Frame>;
@@ -672,11 +722,11 @@ interface SmokeContext {
  * rendered on it and the merge-base frame (when there is one) was clean. Everything else is counted in the summary.
  */
 function smokeImpact(ctx: SmokeContext): void {
-  const { state, impact, timeline, tree, base, beforeTimeline } = ctx;
+  const { state, impact, frameAtHead, base, beforeTimeline } = ctx;
   let hinted = false;
   for (const route of ctx.impactList) {
     state.routes.push(route);
-    const frame = timeline.latestAtTree(route.route, tree);
+    const frame = frameAtHead(route.route, route.scenario?.file);
     if (!frame) {
       const reason = route.via === 'backend' && ctx.backendScope === 'claim' ? 'not re-captured after the backend change (backendScope "claim")' : 'no frame at HEAD';
       impact.notCaptured.push({ route: route.route, reason });
@@ -784,6 +834,80 @@ async function decide(
   state.decisions = summarize(runtime);
 }
 
+/** The files among `files` with a still the claim names. */
+function claimedSidecars(config: Config, files: Iterable<string>, claimScreens: string[]): Set<string> {
+  const claimed = new Set(claimScreens.map(normalizeScreen));
+  return new Set(claimed.size === 0 ? [] : [...files].filter((file) => stillsNamed(loadSidecar(config.repoDir, file), claimed)));
+}
+
+/** Whether one of the claimed screens (normalized) is a still of the scenario. */
+function stillsNamed({ file, name, stills }: { file: string; name: string; stills: string[] }, claimed: ReadonlySet<string>): boolean {
+  return stills.some((still) =>
+    screenLabels({ route: '', routeKey: '', sourceFiles: [], via: 'sidecar', scenario: { file, name, still } }).some((label) => claimed.has(normalizeScreen(label))),
+  );
+}
+
+/** A claim line's screen that can only be meant as a route: a path without spaces. */
+const ROUTE_CLAIM = /^\/\S*$/;
+
+/** Expect a frame for every claimed route that the changes do not lead to (v0.15); one the app does not have is a failure. */
+function expectClaimedRoutes(
+  config: Config,
+  state: State,
+  claimScreens: string[],
+  graph: ImportGraph,
+  params: Record<string, string>,
+  expected: Map<string, RouteProof>,
+  unfilled: RouteProof[],
+): void {
+  const known = new Set([...graph.routes.map((r) => r.path), ...Object.values(config.staticRoutes).flat()]);
+  const have = new Set([...expected.values(), ...unfilled].flatMap((r) => screenLabels(r).map(normalizeScreen)));
+  for (const screen of new Set(claimScreens.map(normalizeScreen))) {
+    if (!ROUTE_CLAIM.test(screen) || have.has(screen)) continue;
+    const routeKey = gotoRouteKeys(screen, known)[0] ?? screen;
+    if (!known.has(routeKey)) {
+      state.failures.push(`the claim names ${screen}, which is not a route of the app; fix the claim, or add the route to staticRoutes`);
+      continue;
+    }
+    const concrete = concretePath(screen, params);
+    const proof: RouteProof = { route: concrete.ok ? concrete.path : screen, routeKey, sourceFiles: [], via: 'screen', reasons: [] };
+    if (concrete.ok || watcherFills(config, routeKey)) expected.set(screen, proof);
+    else unfilled.push(proof);
+  }
+}
+
+/** Say which claim lines name nothing that is checked (v0.15): a scenario that does not exist fails, other prose is a note. */
+function noteUnmatchedClaims(state: State, claimScreens: string[], proofs: RouteProof[]): void {
+  const have = new Set(proofs.flatMap((r) => screenLabels(r).map(normalizeScreen)));
+  const unmatched = [...new Set(claimScreens.map(normalizeScreen))].filter((screen) => !have.has(screen) && !ROUTE_CLAIM.test(screen));
+  const missing = unmatched.filter((screen) => /^sidecar\s/.test(screen));
+  for (const screen of missing) state.failures.push(`the claim names "${screen}", but no scenario at HEAD has that name or still`);
+  const prose = unmatched.filter((screen) => !missing.includes(screen)).map((screen) => `"${clip(screen)}"`);
+  if (prose.length > 0) state.notes.push(`claim lines that name no route or still, so nothing was checked for them: ${prose.slice(0, 5).join(', ')}${prose.length > 5 ? ` and ${prose.length - 5} more` : ''}`);
+}
+
+const OUTSIDE_GLOBS = 'changed, used by routes, but outside screenGlobs';
+const LOOKS_LIKE_SOURCE = /\.(vue|[cm]?[jt]sx?|css|scss|less)$/;
+
+/** Changed source files that pages import but that `screenGlobs` leaves out (v0.15): their effect is not proved, so say so. */
+function noteUnwatched(config: Config, state: State, changed: string[], graph: ImportGraph): void {
+  const { isScreen, isBackend, isSidecar } = classifier(config);
+  const ignored = picomatch(config.ignoreScreenGlobs, { dot: true });
+  const files = changed.filter((f) => !isScreen(f) && !isBackend(f) && !isSidecar(f) && !ignored(f) && (graph.fileToRoutes.get(f)?.length ?? 0) > 0);
+  if (files.length === 0) return;
+  const shown = files.slice(0, 5).map((f) => `${f} (${plural(graph.fileToRoutes.get(f)!.length, 'route')})`);
+  state.notes.push(`${OUTSIDE_GLOBS}, so nothing was captured for: ${shown.join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`);
+}
+
+/** An error frame whose only problems are console errors that the page also logged at the merge-base (v0.15). */
+function sameErrorsBefore(frame: Frame, before: BeforeProof | undefined): boolean {
+  if (!frame.onlyConsoleErrors || !before) return false;
+  // Ids, ports and hashes differ between two loads of the same page.
+  const plain = (reason: string): string => reason.replace(/\b(?=[0-9a-f-]*\d)[0-9a-f-]{8,}\b|\d+/gi, '#');
+  const known = new Set(before.reasons.map(plain));
+  return frame.reasons.every((reason) => known.has(plain(reason)));
+}
+
 interface ExpectedScenario {
   file: string;
   name: string;
@@ -862,6 +986,11 @@ const RENDER_CHECKED = /\.vue$/;
  * layouts count: they are in the mounted tree. Frames without the data (production build, non-Vue app, older
  * frames) cannot say either way, so they never fail a file; the skip is noted.
  */
+/** The changed-component check's view of a frame: components that are on the page but hidden do not count (v0.15). */
+function showsFile(frame: Frame, file: string): boolean {
+  return frame.renderedFiles!.includes(file) && !frame.hiddenFiles?.includes(file);
+}
+
 function checkRendered(config: Config, state: State, list: RouteProof[], headlines: Map<RouteProof, Frame>): void {
   if (config.renderCheck === 'off') return;
   const files = new Set<string>();
@@ -873,9 +1002,9 @@ function checkRendered(config: Config, state: State, list: RouteProof[], headlin
     if (seen.length === 0) continue; // no clean frame to look at; the failure for that is already recorded
     const known = seen.filter((r) => Array.isArray(headlines.get(r)!.renderedFiles));
     const unknown = seen.filter((r) => !Array.isArray(headlines.get(r)!.renderedFiles));
-    const rendered = known.filter((r) => headlines.get(r)!.renderedFiles!.includes(file));
+    const rendered = known.filter((r) => showsFile(headlines.get(r)!, file));
     // A scenario can show what the route's own still does not (an open modal): any of its stills counts.
-    const viaSidecar = [...headlines].find(([r, f]) => r.via === 'sidecar' && Array.isArray(f.renderedFiles) && f.renderedFiles.includes(file))?.[0];
+    const viaSidecar = [...headlines].find(([r, f]) => r.via === 'sidecar' && Array.isArray(f.renderedFiles) && showsFile(f, file))?.[0];
 
     if (rendered.length === 0 && viaSidecar?.scenario) {
       state.notes.push(`${file} rendered in sidecar ${viaSidecar.scenario.file} still ${viaSidecar.scenario.still}`);
@@ -892,6 +1021,12 @@ function checkRendered(config: Config, state: State, list: RouteProof[], headlin
       state.notes.push(
         `render check skipped for ${file}: no rendered-component data for ${unknown.map((r) => r.route).join(', ')} (production build or not a Vue 3 dev app)`,
       );
+      continue;
+    }
+    if (known.some((r) => headlines.get(r)!.hiddenFiles?.includes(file))) {
+      const hidden = `${file} is on ${routes.map((r) => r.route).join(', ')} but hidden, so no still shows it; open it in a sidecar scenario, or add it to ignoreScreenGlobs`;
+      if (config.renderCheck === 'warn') state.notes.push(hidden);
+      else state.failures.push(hidden);
       continue;
     }
     const message = `${file} never rendered on ${routes.map((r) => r.route).join(', ')}; seed the state that shows it (RecordsVisualProofRoutes) or add it to ignoreScreenGlobs`;
@@ -955,6 +1090,10 @@ interface WaitContext {
   timeline: Timeline;
   /** Changed files (config-relative), whose mtimes show edits the daemon may not have heard about yet. */
   changed: string[];
+  /** Gitignored sidecar files: an edit to one does not move the working tree. */
+  local: ReadonlySet<string>;
+  /** Whether a route has a frame at HEAD's tree. */
+  atHead: (route: RouteProof) => boolean;
   state: State;
   /** Moved out by the time spent waiting: the wait does not eat finish's own budget. */
   clock: Clock;
@@ -979,24 +1118,49 @@ const RECENT_EVENT_MS = 2000;
  * tree (or one that carries to it) or the daemon goes idle, for at most `finishWaitMs`. Impact routes are
  * never waited for. While it waits, it asks the watcher to capture the claim screens ahead of whatever impact
  * routes it is busy with (`claim-request.json`). An idle daemon, or none, means the timeline is final.
+ *
+ * v0.15: the request lists the headlines without a frame, and `status.askedLeft` says how much of what was asked for can
+ * still arrive. Once the watcher has answered and nothing is left, waiting is over, however long its queue: a route whose
+ * params nothing fills, or whose capture failed, is reported at once. An idle watcher is asked too, when the working tree
+ * is what HEAD has (its frame at HEAD may have been evicted, or never asked for).
  */
 async function waitForDaemon(ctx: WaitContext): Promise<void> {
-  const { config, dirs, tree, list, timeline, state } = ctx;
+  const { config, dirs, list, timeline, state } = ctx;
   const files = statusFiles(dirs);
   const startedAt = ctx.now();
   ctx.clock.waitingSince = startedAt;
   const settled = new Set<RouteProof>();
   let asked = false;
+  let rev = 0;
+  let last = false;
   try {
     for (;;) {
       if (state.closed) return;
       for (const route of list) {
-        if (!settled.has(route) && (timeline.latestAtTree(route.route, tree) || (await ctx.carried(route)))) settled.add(route);
+        if (!settled.has(route) && (ctx.atHead(route) || (await ctx.carried(route)))) settled.add(route);
       }
-      if (state.closed || settled.size === list.length) return;
+      if (state.closed || last || settled.size === list.length) return;
       const status = readStatusFile(files.status);
       if (!status || status.state === 'stopped' || status.state === 'error' || watcherPid(dirs, status) === null) return;
-      if (!(await daemonBusy(config, dirs, ctx.changed, status, timeline))) return;
+      const missing = list.filter((r) => !settled.has(r));
+      if (typeof status.askedLeft === 'number') {
+        const claim = status.claim as ClaimStatus | undefined;
+        if (!asked) {
+          asked = true;
+          const busy = status.state !== 'ready' || status.pending === true;
+          if (busy || (await workingTreeHash(config.repoDir, dirs.scratchDir).catch(() => null)) === ctx.tree) {
+            rev = requestClaimCapture(files.claimRequest, 'finish', Date.now(), {
+              routes: missing.filter((r) => !r.scenario).map((r) => r.route),
+              sidecars: [...new Set(missing.flatMap((r) => (r.scenario ? [r.scenario.file] : [])))],
+            });
+          }
+          if (rev > 0) logLine(dirs, `waiting up to ${Math.round(ctx.waitMs / 1000)} s for ${missing.length} headline(s); asked the watcher for them first`);
+        } else if (rev > 0 && (claim?.request ?? 0) >= rev && status.askedLeft === 0) {
+          last = true; // nothing more is coming; look at the timeline once more, for a frame recorded since
+          continue;
+        }
+      }
+      if (rev === 0 && !(await daemonBusy(config, dirs, ctx.changed, status, timeline, list.some((r) => !settled.has(r) && r.scenario !== undefined && ctx.local.has(r.scenario.file))))) return;
       if (!asked && ctx.claimed) {
         asked = true;
         requestClaimCapture(files.claimRequest, 'finish');
@@ -1004,9 +1168,8 @@ async function waitForDaemon(ctx: WaitContext): Promise<void> {
       }
       if (ctx.now() - startedAt >= ctx.waitMs) {
         const seconds = ((ctx.now() - startedAt) / 1000).toFixed(1);
-        const missing = list.filter((r) => !settled.has(r)).map((r) => stillLabel(r));
         const left = outstanding(status as Record<string, unknown>);
-        const waitingFor = `waiting for ${missing.slice(0, 3).join(', ')}${missing.length > 3 ? ` and ${missing.length - 3} more` : ''}`;
+        const waitingFor = `waiting for ${missing.slice(0, 3).map(stillLabel).join(', ')}${missing.length > 3 ? ` and ${missing.length - 3} more` : ''}`;
         state.failures.push(`capture still in progress after ${seconds} s (${[waitingFor, left].filter(Boolean).join('; ')})`);
         return;
       }
@@ -1026,6 +1189,7 @@ async function daemonBusy(
   changed: string[],
   status: Partial<Status>,
   timeline: Timeline,
+  localMissing: boolean,
 ): Promise<boolean> {
   if (status.state === 'capturing' || status.pending === true) return true;
 
@@ -1040,6 +1204,7 @@ async function daemonBusy(
     }
   });
   if (!recentEvent && !unheard) return false;
+  if (localMissing) return true; // a gitignored scenario waits for its frame, and the tree cannot show that
 
   // Recent activity only matters while the working tree has moved past what was last captured.
   const newest = timeline.list().at(-1);
@@ -1172,7 +1337,7 @@ function renderProofBlock(state: State): string {
       lines.push('', after, '');
     }
     if (route.caption) lines.push(`_${escapeCaption(route.caption)}_`, '');
-    lines.push(stillLine(`\`${label}\` · ${route.status} · tree ${short}${route.scenario ? ` · ${route.scenario.file}` : ''}`, route));
+    lines.push(stillLine(`\`${label}\` · ${route.status}${route.redirectedTo ? ` · redirected to \`${route.redirectedTo}\`` : ''} · tree ${short}${route.scenario ? ` · ${route.scenario.file}` : ''}`, route));
   }
   if (state.baseCommit && state.routes.some((r) => r.before)) {
     lines.push('', `_Before: the frontend at merge-base \`${state.baseCommit.slice(0, SHORT_TREE)}\`, against the current backend and seed data._`);
@@ -1379,6 +1544,7 @@ export async function finishCommand(ctx: FinishCommandContext): Promise<number> 
     if (result.claim) out(`\n${renderClaimSection(result.claim).join('\n')}\n`);
   }
   if (result.noScreenChanges) err(`visual-proof finish: no screen changes (diffed ${describeRange(result.range)})\n`);
+  if (result.noScreenChanges) for (const note of result.notes.filter((n) => n.startsWith(OUTSIDE_GLOBS))) err(`visual-proof finish: note: ${note}\n`);
   for (const failure of result.failures) err(`visual-proof finish: ${failure}\n`);
   for (const hint of result.hints) err(`visual-proof finish: hint: ${hint}\n`);
   return code;

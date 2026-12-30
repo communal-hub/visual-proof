@@ -118,6 +118,14 @@ describe('Timeline eviction', () => {
     expect(fs.readdirSync(path.join(scratch, 'frames'))).toHaveLength(2);
   });
 
+  it("keeps a route's newest frame while an older frame of another route can go (v0.15)", () => {
+    const tl = new Timeline(scratch, 3);
+    tl.append(frame({ route: '/claimed' }), png(1));
+    for (let n = 2; n <= 6; n++) tl.append(frame({ route: '/busy' }), png(n));
+    expect(tl.list().map((f) => f.id)).toEqual(['f-000001', 'f-000005', 'f-000006']);
+    expect(fs.readdirSync(path.join(scratch, 'frames')).sort()).toEqual(['f-000001.png', 'f-000005.png', 'f-000006.png']);
+  });
+
   it('evicts across all sessions, oldest first', () => {
     const tl = new Timeline(scratch, 2);
     tl.append(frame({ sessionId: 's-1' }), png(1));

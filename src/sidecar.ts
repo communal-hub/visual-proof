@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
@@ -58,6 +59,13 @@ export interface Sidecar {
   /** Names of the `still` steps, in order. */
   stills: string[];
   errors: SidecarError[];
+  /** {@link scenarioHash} of the text it was parsed from. */
+  hash: string;
+}
+
+/** Stable hash of a scenario's text, kept on its frames: a gitignored scenario is not part of the tree hash. */
+export function scenarioHash(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
 }
 
 /** Named sizes for `viewport <name>`. */
@@ -197,7 +205,7 @@ export function parseSidecar(text: string, file: string): Sidecar {
   if (steps.length === 0 && errors.length === 0) {
     errors.push({ line: 0, message: 'no steps (the file is empty or only comments)' });
   }
-  return { file, name: sidecarName(file), steps, stills: steps.filter((s) => s.verb === 'still').map((s) => (s as { name: string }).name), errors };
+  return { file, name: sidecarName(file), steps, stills: steps.filter((s) => s.verb === 'still').map((s) => (s as { name: string }).name), errors, hash: scenarioHash(text) };
 }
 
 /**
@@ -316,7 +324,7 @@ export function loadSidecar(repoDir: string, file: string): Sidecar {
     return parseSidecar(fs.readFileSync(path.join(repoDir, file), 'utf8'), file);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code ?? 'unreadable';
-    return { file, name: sidecarName(file), steps: [], stills: [], errors: [{ line: 0, message: `cannot read the file (${code})` }] };
+    return { file, name: sidecarName(file), steps: [], stills: [], errors: [{ line: 0, message: `cannot read the file (${code})` }], hash: '' };
   }
 }
 

@@ -223,6 +223,12 @@ describe('capture-quality fields (v0.3)', () => {
     expect(parse({ warmupRoutes: [] }).warmupRoutes).toEqual([]);
   });
 
+  it('reads pace, fast by default, and rejects anything else', () => {
+    expect(parse({}).pace).toBe('fast');
+    expect(parse({ pace: 'real' }).pace).toBe('real');
+    expect(() => parse({ pace: 'slow' })).toThrow('"pace" must be "fast" or "real", got "slow"');
+  });
+
   it('reads renderCheck and rejects anything else', () => {
     for (const mode of ['fail', 'warn', 'off']) expect(parse({ renderCheck: mode }).renderCheck).toBe(mode);
     expect(() => parse({ renderCheck: 'maybe' })).toThrow('"renderCheck" must be "fail", "warn" or "off", got "maybe"');

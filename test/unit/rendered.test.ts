@@ -1,7 +1,7 @@
 import path from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
-import { MAX_RENDERED_FILES, normalizeRenderedFiles, renderedFilesScript } from '../../src/rendered.js';
+import { hiddenFilesScript, MAX_RENDERED_FILES, normalizeRenderedFiles, renderedFilesScript } from '../../src/rendered.js';
 import { tmpDir } from './helpers.js';
 
 // Fake Vue 3 internals: just the fields the walker reads (`component`, `subTree`, `children`, `suspense`).
@@ -118,5 +118,24 @@ describe('normalizeRenderedFiles', () => {
   it('caps the list', () => {
     const many = Array.from({ length: MAX_RENDERED_FILES + 50 }, (_, i) => path.join(repo, `src/C${i}.vue`));
     expect(normalizeRenderedFiles(many, repo)).toHaveLength(MAX_RENDERED_FILES);
+  });
+});
+
+describe('hiddenFilesScript (v0.15)', () => {
+  const dom = (visible: boolean, inner: boolean[] = []) => ({ nodeType: 1, checkVisibility: () => visible, querySelectorAll: () => inner.map((v) => ({ checkVisibility: () => v })) });
+  const node = (visible: boolean, inner: boolean[] = [], ...children: unknown[]): VNode => ({ type: 'div', el: dom(visible, inner), children });
+  const hidden = (tree: VNode): string[] => {
+    const document = { querySelector: () => ({ __vue_app__: appOf('/r/App.vue', tree) }) };
+    return [...(vm.runInNewContext(hiddenFilesScript('#app'), { document }) as string[])].sort();
+  };
+
+  it('lists a component whose elements are all hidden, not one with something visible, nor one without elements', () => {
+    expect(
+      hidden(node(true, [], comp('/r/Panel.vue', node(false, [false])), comp('/r/Shown.vue', node(true)), comp('/r/Contents.vue', node(false, [true])), comp('/r/Provider.vue', { type: 'Comment', children: 'v-if' }))),
+    ).toEqual(['/r/Panel.vue']);
+  });
+
+  it('a component shows when any instance or any child does', () => {
+    expect(hidden(node(true, [], comp('/r/Tab.vue', node(false)), comp('/r/Tab.vue', node(true)), comp('/r/Wrap.vue', { type: 'Fragment', children: [comp('/r/In.vue', node(true))] })))).toEqual([]);
   });
 });

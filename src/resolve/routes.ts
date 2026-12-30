@@ -76,3 +76,14 @@ export function concretePath(
 export function joinUrl(appUrl: string, routePath: string): string {
   return appUrl.replace(/\/+$/, '') + (routePath.startsWith('/') ? routePath : `/${routePath}`);
 }
+
+/** `{ finalPath }` when the page asked for at `url` ended on another one (a redirect), else nothing. */
+export function finalPath(url: string, finalUrl: string | undefined): { finalPath?: string } {
+  try {
+    const trim = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p);
+    const ended = trim(new URL(finalUrl ?? '').pathname);
+    return ended === trim(new URL(url).pathname) ? {} : { finalPath: ended };
+  } catch {
+    return {}; // a fake, or a page that never loaded
+  }
+}

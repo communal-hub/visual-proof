@@ -67,6 +67,11 @@ export interface Status {
   queue?: number;
   /** v0.13: what is left of the batch being captured, by tier (claim screens first, impact last); absent while idle. */
   remaining?: RemainingWork;
+  /**
+   * v0.15: captures asked for by name (claim screens, and what a claim request lists) that may still produce a frame, queued
+   * changes included. At 0 `finish` has nothing left to wait for, whatever else is queued.
+   */
+  askedLeft?: number;
   /** v0.13: whether the claim screens have clean frames at the current tree (`ready --claim` waits on it). */
   claim?: ClaimStatus;
   /** v0.13: the directory of the config the watcher runs with. */

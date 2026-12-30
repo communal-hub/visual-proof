@@ -24,7 +24,7 @@
       "tier": "fs-watch",
       "status": "ok",
       "required": true,
-      "detail": "25 screen file(s), 1 backend file(s) match the globs"
+      "detail": "26 screen file(s), 1 backend file(s) match the globs"
     },
     "barrier": {
       "tier": "vite-hmr",
@@ -48,7 +48,7 @@
       "tier": "import-graph",
       "status": "ok",
       "required": false,
-      "detail": "16 route(s), 22 file(s) mapped, 0 unresolved"
+      "detail": "17 route(s), 23 file(s) mapped, 0 unresolved"
     },
     "params": {
       "tier": "config",

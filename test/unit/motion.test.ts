@@ -32,18 +32,18 @@ describe('glidePath', () => {
   });
 
   it('glides take longer over longer distances, within bounds', () => {
-    expect(glideMs(0)).toBe(280);
+    expect(glideMs(0)).toBe(160);
     expect(glideMs(400)).toBeGreaterThan(glideMs(100));
-    expect(glideMs(10_000)).toBe(900);
+    expect(glideMs(10_000)).toBe(400);
   });
 });
 
 describe('typingDelayMs', () => {
-  it('types any value in about a second, never slower than 70 ms or faster than 15 ms a key', () => {
-    expect(typingDelayMs(1)).toBe(70);
-    expect(typingDelayMs(22)).toBe(50);
-    expect(typingDelayMs(500)).toBe(15);
-    expect(typingDelayMs(0)).toBe(70);
+  it('types any value in under half a second, never slower than 40 ms or faster than 4 ms a key', () => {
+    expect(typingDelayMs(1)).toBe(40);
+    expect(typingDelayMs(22)).toBe(20);
+    expect(typingDelayMs(500)).toBe(4);
+    expect(typingDelayMs(0)).toBe(40);
   });
 });
 

@@ -50,3 +50,24 @@ export function hostBlocker(options: HostBlockerOptions): (url: string) => boole
     return block.some((re) => re.test(host));
   };
 }
+
+/**
+ * The same blocking as Chromium `--host-resolver-rules`: a blocked host does not resolve. Unlike request interception
+ * (`context.route`), which switches the browser's HTTP cache off, this leaves the cache on, so a page's unchanged
+ * modules are not downloaded again for every capture. `map` sends a `host:port` elsewhere (`visual-proof before`).
+ * Rules are tried in order, `EXCLUDE` before all of them. Empty when there is nothing to block or map.
+ */
+export function hostResolverRules(options: HostBlockerOptions, map: { from: string; to: string } | null = null): string {
+  const forms = (glob: string): string[] => {
+    const host = glob.trim().toLowerCase().replace(/\.$/, '');
+    return host.startsWith('*.') ? [host.slice(2), host] : [host];
+  };
+  const rules: string[] = map ? [`MAP ${map.from} ${map.to}`] : [];
+  if (options.blockHosts.length > 0) {
+    // A host mapped to itself: the first match wins, so the app's own hosts are out of reach of the rules below.
+    for (const host of new Set(options.ownUrls.map(hostOf).filter((h): h is string => h !== null))) rules.push(`MAP ${host} ${host}`);
+    for (const glob of options.allowHosts.flatMap(forms)) rules.push(`EXCLUDE ${glob}`);
+    for (const glob of options.blockHosts.flatMap(forms)) rules.push(`MAP ${glob} ~NOTFOUND`);
+  }
+  return rules.join(', ');
+}

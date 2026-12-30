@@ -43,6 +43,7 @@ export const DEFAULT_BLOCK_HOSTS: readonly string[] = [
   '*.sentry.io',
 ];
 
+export type Pace = 'fast' | 'real';
 export type RenderCheckMode = 'fail' | 'warn' | 'off';
 
 /** How a route with params that no earlier tier fills gets an id (v0.8): from the links of its parent page, or not at all. */
@@ -165,6 +166,11 @@ export interface Config {
   allowHosts: string[];
   /** When a page counts as settled: no network for `networkIdleMs`, waiting at most `maxWaitMs`. */
   settle: { networkIdleMs: number; maxWaitMs: number };
+  /**
+   * v0.16: `fast` (default) skips the page's own waiting (timers, fixed waits, animations) in captures and scenarios,
+   * and does it again at `real` pace when anything about the result is not clean. `real` always waits.
+   */
+  pace: Pace;
   maxFrames: number;
   /**
    * What `finish` has for its own work: reading frames, model decisions and the replay video. Waiting for the watcher
@@ -201,7 +207,9 @@ export interface FocusConfig {
   mode: FocusMode;
   /** At most this many impact routes are captured per batch (headlines always are); `0` captures none. */
   maxImpact: number;
-  /** v0.13: impact routes captured side by side (pages of one browser context); headlines are always one at a time, first. */
+  /** v0.15: at most this many scenarios the claim does not name are replayed because of a change to what they visit. */
+  maxScenarios: number;
+  /** Routes captured side by side (pages of one browser context), headlines first; scenarios always run alone. */
   impactConcurrency: number;
 }
 
@@ -334,6 +342,7 @@ export function parseConfig(
       networkIdleMs: settle?.posInt('networkIdleMs') ?? DEFAULT_NETWORK_IDLE_MS,
       maxWaitMs: settle?.posInt('maxWaitMs') ?? DEFAULT_SETTLE_MAX_WAIT_MS,
     },
+    pace: parsePace(v.string('pace'), errors),
     maxFrames: v.posInt('maxFrames') ?? 200,
     finishBudgetMs: v.posInt('finishBudgetMs') ?? DEFAULT_FINISH_BUDGET_MS,
     finishWaitMs: v.nonNegInt('finishWaitMs') ?? DEFAULT_FINISH_WAIT_MS,
@@ -478,6 +487,8 @@ function parseRoles(raw: Record<string, string> | undefined, errors: string[]): 
 }
 
 export const DEFAULT_MAX_IMPACT = 40;
+/** Scenarios take seconds to tens of seconds each and run one at a time, so few are replayed unasked. */
+export const DEFAULT_MAX_SCENARIOS = 3;
 /** Most impact captures that may run side by side; more only starves the dev server. */
 export const MAX_IMPACT_CONCURRENCY = 4;
 /**
@@ -490,13 +501,13 @@ export const DEFAULT_FINISH_WAIT_MS = 150_000;
 export const DEFAULT_BEFORE_START_TIMEOUT_MS = 180_000;
 
 function parseFocus(value: unknown, errors: string[]): FocusConfig {
-  const focus: FocusConfig = { mode: 'claim', maxImpact: DEFAULT_MAX_IMPACT, impactConcurrency: DEFAULT_IMPACT_CONCURRENCY };
+  const focus: FocusConfig = { mode: 'claim', maxImpact: DEFAULT_MAX_IMPACT, maxScenarios: DEFAULT_MAX_SCENARIOS, impactConcurrency: DEFAULT_IMPACT_CONCURRENCY };
   if (value === undefined) return focus;
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     errors.push('"focus" must be an object');
     return focus;
   }
-  const { mode, maxImpact, impactConcurrency } = value as Record<string, unknown>;
+  const { mode, maxImpact, maxScenarios, impactConcurrency } = value as Record<string, unknown>;
   if (mode !== undefined) {
     if (mode === 'claim' || mode === 'all') focus.mode = mode;
     else errors.push(`"focus.mode" must be "claim" or "all", got ${JSON.stringify(mode)}`);
@@ -504,6 +515,10 @@ function parseFocus(value: unknown, errors: string[]): FocusConfig {
   if (maxImpact !== undefined) {
     if (Number.isInteger(maxImpact) && (maxImpact as number) >= 0) focus.maxImpact = maxImpact as number;
     else errors.push(`"focus.maxImpact" must be a non-negative integer, got ${JSON.stringify(maxImpact)}`);
+  }
+  if (maxScenarios !== undefined) {
+    if (Number.isInteger(maxScenarios) && (maxScenarios as number) >= 0) focus.maxScenarios = maxScenarios as number;
+    else errors.push(`"focus.maxScenarios" must be a non-negative integer, got ${JSON.stringify(maxScenarios)}`);
   }
   if (impactConcurrency !== undefined) {
     if (Number.isInteger(impactConcurrency) && (impactConcurrency as number) >= 1 && (impactConcurrency as number) <= MAX_IMPACT_CONCURRENCY) focus.impactConcurrency = impactConcurrency as number;
@@ -544,6 +559,12 @@ function parseBackendScope(value: string | undefined, errors: string[]): Backend
   if (value === 'session' || value === 'claim') return value;
   errors.push(`"backendScope" must be "session" or "claim", got ${JSON.stringify(value)}`);
   return 'session';
+}
+
+function parsePace(value: string | undefined, errors: string[]): Pace {
+  if (value === undefined || value === 'fast' || value === 'real') return value ?? 'fast';
+  errors.push(`"pace" must be "fast" or "real", got ${JSON.stringify(value)}`);
+  return 'fast';
 }
 
 function parseRenderCheck(value: string | undefined, errors: string[]): RenderCheckMode {

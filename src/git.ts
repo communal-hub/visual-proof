@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -187,6 +187,43 @@ export async function treeBlobs(repoDir: string, tree: string): Promise<Map<stri
 export async function showAtHead(repoDir: string, file: string): Promise<string | null> {
   const result = await git(repoDir, ['show', `HEAD:./${file}`], {}, true);
   return result.ok ? result.stdout : null;
+}
+
+/** {@link showAtHead} for many files in one git process; a file HEAD does not have is left out. */
+export async function showManyAtHead(repoDir: string, files: string[]): Promise<Map<string, string>> {
+  const contents = new Map<string, string>();
+  if (files.length === 0) return contents;
+  const output = await new Promise<Buffer>((resolve, reject) => {
+    const child = spawn('git', ['cat-file', '--batch'], { cwd: repoDir, stdio: ['pipe', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.on('error', reject);
+    child.on('close', () => resolve(Buffer.concat(chunks)));
+    child.stdin.on('error', () => {}); // git went away; the output says how far it got
+    child.stdin.end(files.map((file) => `HEAD:./${file}\n`).join(''));
+  });
+  // Per file: `<id> blob <size>\n<content>\n`, or `<name> missing\n`.
+  let at = 0;
+  for (const file of files) {
+    const end = output.indexOf(10, at);
+    if (end < 0) break;
+    const size = /^[0-9a-f]+ \w+ (\d+)$/.exec(output.toString('utf8', at, end))?.[1];
+    at = end + 1;
+    if (size === undefined) continue;
+    contents.set(file, output.toString('utf8', at, at + Number(size)));
+    at += Number(size) + 1;
+  }
+  return contents;
+}
+
+/**
+ * Which of `files` (`repoDir`-relative) git ignores and does not track. A file that matches `.gitignore` but is
+ * committed anyway is not one of them.
+ */
+export async function ignoredFiles(repoDir: string, files: string[]): Promise<Set<string>> {
+  if (files.length === 0) return new Set();
+  const args = ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ...files];
+  return new Set(splitNul((await git(repoDir, args, { GIT_LITERAL_PATHSPECS: '1' })).stdout));
 }
 
 /**
