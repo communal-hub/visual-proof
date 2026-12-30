@@ -9,6 +9,7 @@ import Profile from '../pages/Profile.vue'
 import Long from '../pages/Long.vue'
 import Flagged from '../pages/Flagged.vue'
 import Interact from '../pages/Interact.vue'
+import Wizard from '../pages/Wizard.vue'
 import InvoiceNew from '../pages/InvoiceNew.vue'
 import ProjectList from '../pages/ProjectList.vue'
 import ProjectDetail from '../pages/ProjectDetail.vue'
@@ -32,6 +33,7 @@ const routes = [
   { path: '/long', component: Long },
   { path: '/flagged', component: Flagged },
   { path: '/manage/interact', component: Interact },
+  { path: '/manage/wizard', component: Wizard },
   {
     path: '/settings',
     component: Settings,

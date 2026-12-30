@@ -4,9 +4,10 @@ import { chromium, type Browser as PwBrowser, type BrowserContext, type Locator,
 import type { Config } from './config.js';
 import { consoleErrorFilter } from './console.js';
 import { SIDECAR_TEXT_LIMIT } from './decisions/sidecar.js';
+import { installFastTime, passTime } from './fast-time.js';
 import { firstLine } from './text.js';
 import { compileHostGlob, hostBlocker, hostResolverRules } from './hosts.js';
-import { ACTION_PAUSE_MS, CURSOR_HIDE_CSS, CURSOR_SCRIPT, GLIDE_STEP_MS, glidePath, nonCssSelectors, recordingStyleScript, ScreenRecorder, typingDelayMs, type Point } from './motion.js';
+import { ACTION_PAUSE_MS, CURSOR_HIDE_CSS, CURSOR_SCRIPT, FAST_FRAME_GAP_MS, GLIDE_STEP_MS, glidePath, nonCssSelectors, recordingStyleScript, ScreenRecorder, typingDelayMs, type Point } from './motion.js';
 import { hiddenFilesScript, normalizeRenderedFiles, renderedFilesScript } from './rendered.js';
 import { FAILED_STILL, roleEmail, type SidecarStep } from './sidecar.js';
 import type { FrameStep } from './timeline.js';
@@ -167,6 +168,8 @@ export interface ScenarioResult {
   ms: number;
   /** v0.15: stopped by `plan.overtaken`; the stills are incomplete and not to be kept. */
   overtaken?: boolean;
+  /** v0.16: the page sent requests that may have changed something on the backend (anything but GET, HEAD and OPTIONS). */
+  wrote?: boolean;
   /** v0.13: how long each step that ran took (ms), in order; the failing step is the last one. */
   steps?: Array<{ line: number; ms: number }>;
 }
@@ -205,6 +208,7 @@ export type BrowserConfig = Pick<
   | 'blockHosts'
   | 'allowHosts'
   | 'settle'
+  | 'pace'
   | 'roles'
 >;
 
@@ -228,6 +232,8 @@ export interface BrowserOptions {
    * answered by a silent stand-in.
    */
   devServer?: { host: string; target: string };
+  /** v0.16: open contexts in this Chromium instead of launching (and closing) one: how a {@link Browser} makes its lanes. */
+  engine?: () => PwBrowser | null;
 }
 
 export const SCENARIO_TIMEOUT_MS = 60_000;
@@ -431,7 +437,8 @@ export class Browser implements Capturer {
   }
 
   async close(): Promise<void> {
-    const browser = this.browser;
+    await Promise.all(this.lanes.splice(0).map((lane) => lane.close()));
+    const { browser, context } = this;
     this.browser = null;
     this.context = null;
     this.loggedIn = false;
@@ -439,7 +446,8 @@ export class Browser implements Capturer {
     this.loginFailure = null;
     for (const page of [...this.pages]) await page.close().catch(() => {});
     this.pages.clear();
-    await browser?.close().catch(() => {});
+    if (this.options.engine) await context?.close().catch(() => {});
+    else await browser?.close().catch(() => {});
   }
 
   // ---- lifecycle -----------------------------------------------------------
@@ -462,7 +470,7 @@ export class Browser implements Capturer {
       await this.close();
     }
     if (this.context) return this.context;
-    this.browser = await chromium.launch({ headless: true, args: ['--disable-dev-shm-usage', ...(this.resolverRules ? [`--host-resolver-rules=${this.resolverRules}`] : [])] });
+    this.browser = this.options.engine?.() ?? await chromium.launch({ headless: true, args: ['--disable-dev-shm-usage', ...(this.resolverRules ? [`--host-resolver-rules=${this.resolverRules}`] : [])] });
     this.context = await this.browser.newContext({
       viewport: this.config.viewport,
       ignoreHTTPSErrors: this.config.ignoreHTTPSErrors,
@@ -605,7 +613,7 @@ export class Browser implements Capturer {
   private async openPage(context: BrowserContext): Promise<Watched> {
     const page = await context.newPage();
     this.pages.add(page);
-    const watched: Watched = { page, network: new NetworkIdle(page), consoleErrors: [], pageErrors: [], navigations: 0 };
+    const watched: Watched = { page, network: new NetworkIdle(page, this.isBlocked), consoleErrors: [], pageErrors: [], navigations: 0 };
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
       // Chromium reports a request we aborted ourselves as a failed resource load; that is not the app's error.
@@ -625,13 +633,13 @@ export class Browser implements Capturer {
    * reloads when it re-optimizes dependencies; apps redirect after a guard), so re-settle whenever that happens
    * mid-stabilisation.
    */
-  private async settleAndRead(watched: Watched, label: string, maxWaitMs = this.config.settle.maxWaitMs): Promise<Dom> {
-    const { page, network } = watched;
+  private async settleAndRead(watched: Watched, label: string, maxWaitMs = this.config.settle.maxWaitMs, fast = false): Promise<Dom> {
+    const { page } = watched;
     let dom = emptyDom();
     for (let attempt = 0; attempt < 4; attempt++) {
       const seen = watched.navigations;
       // No request in flight for `settle.networkIdleMs`, but give up after `settle.maxWaitMs`.
-      if (!(await network.wait(this.config.settle.networkIdleMs, maxWaitMs))) this.settleCapped(watched, label, maxWaitMs);
+      if (!(await this.quiet(watched, maxWaitMs, fast))) this.settleCapped(watched, label, maxWaitMs);
       const settled = await settle(page);
       const read = settled
         ? await readDom(page, this.config.appRoot, this.config.spinnerSelectors, (m) => this.log(`capture ${label}: reading the page failed: ${m}`))
@@ -641,6 +649,17 @@ export class Browser implements Capturer {
       this.log(`capture ${label}: page navigated while settling (attempt ${attempt + 1})`);
     }
     return dom;
+  }
+
+  /** No request in flight for `settle.networkIdleMs` (of page time when it is skipped); false when `maxMs` ran out. */
+  private async quiet({ page, network }: Watched, maxMs: number, fast: boolean): Promise<boolean> {
+    const { networkIdleMs } = this.config.settle;
+    if (!fast) return network.wait(networkIdleMs, maxMs);
+    try {
+      return await passTime(page, network, Math.max(networkIdleMs, FAST_QUIET_MS), maxMs, true);
+    } catch {
+      return network.wait(networkIdleMs, maxMs); // the page navigated away under it
+    }
   }
 
   /** Request lists already logged as keeping a page from settling, so a poll every page makes is said once. */
@@ -667,8 +686,9 @@ export class Browser implements Capturer {
    * Open a fresh page, navigate and wait for the app to settle. The page is returned open: the caller
    * screenshots it if it wants to and must close it.
    */
-  private async loadPage(context: BrowserContext, url: string): Promise<Loaded> {
+  private async loadPage(context: BrowserContext, url: string, fast = false): Promise<Loaded> {
     const watched = await this.openPage(context);
+    if (fast) await installFastTime(watched.page);
     const { page, network, consoleErrors, pageErrors } = watched;
 
     try {
@@ -686,7 +706,7 @@ export class Browser implements Capturer {
       }
 
       const settleStart = Date.now();
-      const dom = navOk ? await this.settleAndRead(watched, url) : emptyDom();
+      const dom = navOk ? await this.settleAndRead(watched, url, undefined, fast) : emptyDom();
       return {
         page,
         navOk,
@@ -707,8 +727,18 @@ export class Browser implements Capturer {
     }
   }
 
+  /** v0.16: in fast time when that gives a clean page, else at the page's own pace. */
   private async captureOnce(context: BrowserContext, url: string): Promise<CaptureResult & { httpStatus: number | null }> {
-    const loaded = await this.loadPage(context, url);
+    if (this.fastTime) {
+      const fast = await this.captureAtPace(context, url, true);
+      if (hasStaleDepError(fast.signals.consoleErrors)) return fast; // the caller waits for Vite, then tries again
+      if (fast.signals.navOk && (fast.httpStatus ?? 200) < 400 && doubt(fast.signals) === null) return fast;
+    }
+    return this.captureAtPace(context, url, false);
+  }
+
+  private async captureAtPace(context: BrowserContext, url: string, fast: boolean): Promise<CaptureResult & { httpStatus: number | null }> {
+    const loaded = await this.loadPage(context, url, fast);
     const { page, navOk, httpStatus, dom, consoleErrors, pageErrors } = loaded;
     const { fullText: _fullText, ...signalDom } = dom; // the long text goes to the sidecar, not into the signals
     try {
@@ -821,7 +851,51 @@ export class Browser implements Capturer {
    * a screenshot of where the page was. The whole run is bounded (`scenarioTimeoutMs`, 60 s): a scenario cannot
    * hang. `login <role>` switches the shared session; the default login is restored afterwards.
    */
+  /** v0.16: whether this browser's own context is running a scenario, and the extra ones made for scenarios beside it. */
+  private busy = false;
+  private readonly lanes: Browser[] = [];
+  /** Scenarios that wrote to the backend in a fast run that did not count: trying that again would write twice each time. */
+  private realPaceOnly = new Set<string>();
+
+  /**
+   * Scenarios may run side by side: each gets a context (session, cookies, HTTP cache) that no other uses meanwhile,
+   * so `login <role>` in one never reaches another. The contexts are kept, so their caches stay warm.
+   */
   async runScenario(plan: ScenarioPlan): Promise<ScenarioResult> {
+    await this.ensureContext(); // also relaunches a Chromium that went away, which the lanes live in
+    let lane: Browser | undefined = [this, ...this.lanes].find((b) => !b.busy);
+    if (!lane) {
+      lane = new Browser(this.config, { ...this.options, engine: () => this.browser });
+      lane.realPaceOnly = this.realPaceOnly;
+      this.lanes.push(lane);
+    }
+    lane.busy = true;
+    try {
+      return await lane.runInOwnContext(plan);
+    } finally {
+      lane.busy = false;
+    }
+  }
+
+  private async runInOwnContext(plan: ScenarioPlan): Promise<ScenarioResult> {
+    if (!this.fastTime || this.realPaceOnly.has(plan.file)) return this.runAtPace(plan, false);
+    const fast = await this.runAtPace(plan, true);
+    const doubt = fast.overtaken ? null : doubtful(fast);
+    if (doubt === null) return fast;
+    if (fast.wrote) this.realPaceOnly.add(plan.file);
+    // Fast time only ever speeds up a good result: anything else is decided at the page's own pace.
+    this.log(`scenario ${plan.file}: ${doubt} in fast time (${fast.ms} ms); running it again at real pace`);
+    if (plan.record) fs.rmSync(plan.record.dir, { recursive: true, force: true });
+    const real = await this.runAtPace(plan, false);
+    return { ...real, ms: fast.ms + real.ms, ...(fast.wrote || real.wrote ? { wrote: true } : {}) };
+  }
+
+  /** Not with `fixedTime`: a debounce that compares times never fires while `Date` stands still. */
+  private get fastTime(): boolean {
+    return this.config.pace !== 'real' && !this.config.fixedTime;
+  }
+
+  private async runAtPace(plan: ScenarioPlan, fast: boolean): Promise<ScenarioResult> {
     const context = await this.ensureContext();
     const started = Date.now();
     const deadline = started + (this.options.scenarioTimeoutMs ?? SCENARIO_TIMEOUT_MS);
@@ -836,10 +910,11 @@ export class Browser implements Capturer {
 
     const watched = await this.openPage(context);
     const { page } = watched;
+    if (fast) await installFastTime(page);
     let recorder: ScreenRecorder | undefined;
     // A clip has one size; a scenario that changes the viewport gets stills only.
     if (plan.record && !plan.steps.some((step) => step.verb === 'viewport')) {
-      recorder = new ScreenRecorder(plan.record.dir, plan.name, this.config.viewport, (m) => this.log(m));
+      recorder = new ScreenRecorder(plan.record.dir, plan.name, this.config.viewport, (m) => this.log(m), fast ? FAST_FRAME_GAP_MS : undefined);
       try {
         // The recording should show the app's own transitions; stills disable animations themselves.
         await page.emulateMedia({ reducedMotion: 'no-preference' });
@@ -870,6 +945,8 @@ export class Browser implements Capturer {
       holdMs: plan.record?.holdMs ?? 0,
       mouse: { x: Math.round(this.config.viewport.width / 2), y: Math.round(this.config.viewport.height / 2) },
       timings: [],
+      fast,
+      writes: 0,
     };
 
     let clip: RecordedClip | undefined;
@@ -899,7 +976,7 @@ export class Browser implements Capturer {
       await page.close().catch(() => {});
       await this.restoreDefaultLogin();
     }
-    return { stills: run.stills, ...(clip ? { clip } : {}), ...(run.failure ? { failure: run.failure } : {}), ...(run.overtaken ? { overtaken: true } : {}), ms: Date.now() - started, steps: run.timings };
+    return { stills: run.stills, ...(clip ? { clip } : {}), ...(run.failure ? { failure: run.failure } : {}), ...(run.overtaken ? { overtaken: true } : {}), ...(watched.network.writes > 0 ? { wrote: true } : {}), ms: Date.now() - started, steps: run.timings };
   }
 
   private async runSteps(run: ScenarioRun): Promise<void> {
@@ -941,6 +1018,7 @@ export class Browser implements Capturer {
     const left = (): number => Math.max(1, run.deadline - Date.now());
     const timeout = (): number => Math.min(run.stepTimeout, left());
     const label = `${run.plan.file}:${step.line}`;
+    if (step.verb !== 'wait' && step.verb !== 'still') run.writes = network.writes;
 
     switch (step.verb) {
       case 'goto':
@@ -948,7 +1026,7 @@ export class Browser implements Capturer {
 
       case 'click':
       case 'fill': {
-        const target = await this.findTarget(page, step.selector, timeout());
+        const target = await this.findTarget(run, step.selector, timeout());
         if (typeof target === 'string') return target;
         try {
           if (run.recorder?.started) await this.humanAction(run, step, target, timeout);
@@ -974,10 +1052,17 @@ export class Browser implements Capturer {
 
       case 'wait': {
         if (step.ms !== undefined) {
+          // After a write the wait may be for the backend (a queued job), whose time cannot be skipped.
+          if (run.fast && network.writes === run.writes) {
+            await passTime(page, network, step.ms, Math.min(step.ms, left()), false);
+            await settle(page);
+            if (run.recorder?.started) run.recorder.hold(Math.min(step.ms, ACTION_PAUSE_MS));
+            return null;
+          }
           await new Promise((resolve) => setTimeout(resolve, Math.min(step.ms!, left())));
           return null;
         }
-        const target = await this.findTarget(page, step.selector!, timeout());
+        const target = await this.findTarget(run, step.selector!, timeout());
         return typeof target === 'string' ? target : null;
       }
 
@@ -1008,7 +1093,7 @@ export class Browser implements Capturer {
 
       case 'still': {
         const started = Date.now();
-        const dom = await this.settleAndRead(run.watched, label, Math.min(this.config.settle.maxWaitMs, left()));
+        const dom = await this.settleAndRead(run.watched, label, Math.min(this.config.settle.maxWaitMs, left()), run.fast);
         const settleMs = Date.now() - started;
         run.recorder?.pause(); // preparing the page for the screenshot is not part of the flow
         const shot = await this.shoot(page, label, network, true);
@@ -1052,7 +1137,7 @@ export class Browser implements Capturer {
         return `navigation failed: ${firstLine(err)}`;
       }
       run.httpStatus = response?.status() ?? null;
-      await this.settleAndRead(run.watched, label, Math.min(this.config.settle.maxWaitMs, Math.max(1, run.deadline - Date.now())));
+      await this.settleAndRead(run.watched, label, Math.min(this.config.settle.maxWaitMs, Math.max(1, run.deadline - Date.now())), run.fast);
       return null;
     };
 
@@ -1088,9 +1173,19 @@ export class Browser implements Capturer {
   }
 
   /** A locator for the first match once it is visible, or why not: `selector not found` / `not visible` / invalid. */
-  private async findTarget(page: Page, selector: string, timeoutMs: number): Promise<Locator | string> {
+  private async findTarget(run: ScenarioRun, selector: string, timeoutMs: number): Promise<Locator | string> {
+    const { page, network } = run.watched;
     const locator = page.locator(selector).first();
     try {
+      if (run.fast) {
+        // It may be behind a timer: let time pass in small steps, for as long as it would have been waited for.
+        const deadline = Date.now() + timeoutMs;
+        for (let passed = 0; passed < timeoutMs && Date.now() < deadline; passed += FIND_STEP_MS) {
+          if (await locator.isVisible()) return locator;
+          await passTime(page, network, FIND_STEP_MS, deadline - Date.now(), false);
+        }
+        timeoutMs = Math.max(1, Math.min(200, deadline - Date.now())); // a last look, for the reason
+      }
       await locator.waitFor({ state: 'visible', timeout: timeoutMs });
       return locator;
     } catch (err) {
@@ -1103,7 +1198,7 @@ export class Browser implements Capturer {
   /** After an action: let the requests it started finish, then paint. A short version of the capture settle. */
   private async afterAction(run: ScenarioRun): Promise<void> {
     const cap = Math.min(this.config.settle.maxWaitMs, 2000, Math.max(1, run.deadline - Date.now()));
-    await run.watched.network.wait(this.config.settle.networkIdleMs, cap);
+    await this.quiet(run.watched, cap, run.fast);
     await settle(run.watched.page);
     // Recording: give the viewer a beat to see what the action did (in the clip; the scenario goes on).
     if (run.recorder?.started) run.recorder.hold(ACTION_PAUSE_MS);
@@ -1132,10 +1227,14 @@ export class Browser implements Capturer {
     const box = await target.boundingBox().catch(() => null);
     if (box) {
       const to = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
-      for (const point of glidePath(run.mouse, to)) {
+      const path = glidePath(run.mouse, to);
+      // In fast time a few points stand for the glide; the clip rests on each for the ones left out.
+      const every = run.fast ? Math.ceil(path.length / 5) : 1;
+      for (let i = (path.length - 1) % every; i < path.length; i += every) {
         if (run.cancelled || run.deadline - Date.now() <= 0) break;
-        await page.mouse.move(point.x, point.y);
+        await page.mouse.move(path[i]!.x, path[i]!.y);
         await sleep(GLIDE_STEP_MS);
+        if (run.fast) run.recorder?.hold(GLIDE_STEP_MS * (every - 1));
       }
       run.mouse = to;
       run.recorder?.hold(120);
@@ -1148,7 +1247,7 @@ export class Browser implements Capturer {
     await page.evaluate(`window.__vpCursor && window.__vpCursor.ring(${run.mouse.x}, ${run.mouse.y})`).catch(() => {});
     await target.fill('', { timeout: timeout() });
     await target.focus({ timeout: timeout() });
-    await target.pressSequentially(step.value, { delay: typingDelayMs(step.value.length), timeout: timeout() });
+    await target.pressSequentially(step.value, { delay: run.fast ? Math.min(12, 100 / Math.max(1, step.value.length)) : typingDelayMs(step.value.length), timeout: timeout() });
     const typed = await target.inputValue({ timeout: 500 }).catch(() => null);
     if (typed !== null && typed !== step.value) await target.fill(step.value, { timeout: timeout() });
   }
@@ -1445,9 +1544,36 @@ interface ScenarioRun {
   timings: Array<{ line: number; ms: number }>;
   /** The plan's `overtaken` said to stop. */
   overtaken?: boolean;
+  /** v0.16: the page's time is skipped rather than waited for. */
+  fast: boolean;
+  /** Requests that may have changed something on the backend, counted when the latest action began. */
+  writes: number;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** How much page time passes per look for a selector that is not there yet. */
+const FIND_STEP_MS = 100;
+/** Idle page time after an action. More than `settle.networkIdleMs`: at real pace the cursor and the clip's rests add to it. */
+const FAST_QUIET_MS = 750;
+
+/** Why a run in fast time cannot be taken as it is, or null. */
+function doubtful(result: ScenarioResult): string | null {
+  if (result.failure) return `line ${result.failure.line} failed (${result.failure.reason})`;
+  for (const { name, signals } of result.stills) {
+    const reason = doubt(signals);
+    if (reason) return `still ${name} ${reason}`;
+  }
+  return null;
+}
+
+function doubt(signals: CaptureSignals): string | null {
+  if (signals.authFailure) return signals.authFailure;
+  if (signals.consoleErrors.length + signals.pageErrors.length > 0) return 'logged errors';
+  if (signals.visibleSpinnerCount > 0) return 'was loading';
+  if (!signals.appRootPresent || signals.appRootChildCount === 0 || signals.screenshotError) return 'was blank';
+  return null;
+}
 
 function failureOf(step: SidecarStep | null, reason: string): { line: number; text: string; reason: string } {
   return { line: step?.line ?? 0, text: step?.text ?? '', reason };
@@ -1475,8 +1601,10 @@ interface Loaded {
 class NetworkIdle {
   private readonly inflight = new Set<Request>();
   private lastActivity = Date.now();
+  /** Requests so far that may have changed something on the backend. */
+  writes = 0;
 
-  constructor(page: Page) {
+  constructor(page: Page, isBlocked: (url: string) => boolean) {
     const touch = (): void => {
       this.lastActivity = Date.now();
     };
@@ -1484,6 +1612,7 @@ class NetworkIdle {
       // v0.13: an event stream never finishes; it is not loading the page.
       if (request.resourceType() === 'eventsource') return;
       this.inflight.add(request);
+      if (!/^(GET|HEAD|OPTIONS)$/.test(request.method()) && !isBlocked(request.url())) this.writes++;
       touch();
     });
     const done = (request: Request): void => {

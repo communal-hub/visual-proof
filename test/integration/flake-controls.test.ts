@@ -232,7 +232,7 @@ describe('settle', () => {
   });
 
   it('reports where the time went', async () => {
-    const browser = await launch();
+    const browser = await launch({ pace: 'real' }); // fast time skips the idle window
     const result = await browser.capture(url('/mask'));
     expect(result.timing).toBeDefined();
     expect(result.timing!.settleMs).toBeGreaterThanOrEqual(150); // the default 250 ms idle window, less what load already used

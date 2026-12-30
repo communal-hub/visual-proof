@@ -245,7 +245,7 @@ describe('finish with sidecars', () => {
 describe('Browser.runScenario limits', () => {
   it('never hangs: a scenario that outlives its time limit stops with an error still for the next pending still', async () => {
     h = await createHarness();
-    const browser = await Browser.launch(h.config, { scenarioTimeoutMs: 2500, stepTimeoutMs: 2000 });
+    const browser = await Browser.launch({ ...h.config, pace: 'real' }, { scenarioTimeoutMs: 2500, stepTimeoutMs: 2000 });
     try {
       const file = '.visual-proof/sidecars/slow.vp';
       const sidecar = parseSidecar([`goto ${INTERACT}`, 'wait 1500', 'wait 1500', 'wait 1500', 'still never-reached'].join('\n'), file);
