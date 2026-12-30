@@ -79,14 +79,14 @@ Only `appUrl` is required.
 | `settle` | `{ "networkIdleMs": 250, "maxWaitMs": 5000 }` | when a page counts as loaded: no request in flight for `networkIdleMs`, waiting at most `maxWaitMs`; see "Settle and latency" |
 | `fixedTime` | none (time is not frozen) | ISO timestamp the page clock is frozen at; see "Flake controls" |
 | `maskSelectors` | `[]` | Playwright selectors covered by a solid box in stills |
-| `blockHosts` | analytics and trackers, see below | hostname globs whose requests are aborted before navigation (replaces the default list; `[]` blocks nothing) |
+| `blockHosts` | analytics and trackers, see below | hostname globs the browser cannot reach (replaces the default list; `[]` blocks nothing) |
 | `allowHosts` | `[]` | hostname globs exempt from `blockHosts` |
-| `maxFrames` | `200` | oldest frames are evicted beyond this |
+| `maxFrames` | `200` | oldest frames are evicted beyond this; a route's newest frame goes last |
 | `finishBudgetMs` | `25000` | time `finish` has for its own work: reading frames, model decisions, the replay video. Waiting for the watcher is not counted (v0.13) |
 | `finishWaitMs` | `150000` | how long `finish` waits for the watcher to capture the headlines (impact routes are never waited for). With the default budget, `finish` stays under a 280 s agent shell limit |
 | `baseRef` | `main` | branch that `finish` diffs against |
 | `decisions` | see "Model decisions" | OpenRouter-backed checks at bounded decision points: `enabled`, `model`, `triage`, `prune`, `verdict`, `captions`, `budgetMs` |
-| `focus` | `{ "mode": "claim", "maxImpact": 40, "impactConcurrency": <half the cores, 1 to 4> }` | which routes get stills (headlines) and which are only smoke-checked (impact); `impactConcurrency` (1 to 4) impact routes are captured side by side; see "Focus: headlines and impact" and "Claim first" |
+| `focus` | `{ "mode": "claim", "maxImpact": 40, "maxScenarios": 3, "impactConcurrency": <half the cores, 1 to 4> }` | which routes get stills (headlines) and which are only smoke-checked (impact); at most `maxScenarios` scenarios the claim does not name are replayed per batch; `impactConcurrency` (1 to 4) routes are captured side by side; see "Focus: headlines and impact" and "Claim first" |
 | `before` | `{ "mode": "warn", "links": ["node_modules", ".env"] }` | before/after pairs from the merge-base frontend: `mode` (`require`, `warn`, `off`), `links`, `viteConfig`, `startTimeoutMs`; see "Before / after" |
 | `claimFile` | `<statusDir>/claim.md` | the claim the change should prove (bullet or numbered lines are criteria); relative to the config dir |
 
@@ -354,7 +354,14 @@ sidecar .visual-proof/sidecars/refund.vp:3: unknown verb "clik" (the verbs are .
 The render check counts sidecar stills: a changed `.vue` file that only mounts after a click passes when a
 sidecar still rendered it (`<file> rendered in sidecar <file> still <name>` note). In the proof block the stills
 come after the route stills, labeled `sidecar <scenario> / <still>`. `.visual-proof/` is usually gitignored for
-the token and the freshness marker; keep the scenarios: `.visual-proof/*` then `!.visual-proof/sidecars/`.
+the token and the freshness marker, and the scenarios can be ignored with it.
+
+**Gitignored or committed.** Both work. A gitignored scenario is read from disk, so nothing about it is in the PR. It
+has no diff, so `finish` expects it when the claim names one of its stills or it visits an expected route; it is a
+headline when claimed, or when it was saved in this watcher session. A claimed one is expected even when no changed
+file is a screen, so name the still in the claim to be sure it is proven. Its frames record a hash of the scenario
+they ran, and stop counting once the file changes. To share scenarios with the team, commit them: `.visual-proof/*`
+then `!.visual-proof/sidecars/`. One that is neither committed nor ignored is not expected.
 
 ## Replay video
 
@@ -390,7 +397,8 @@ magenta box (Playwright-only ones such as `text=...` cannot be applied there; th
 a still is taken (overlays hidden, scrollers grown, the full-page screenshot) the frames are dropped and that
 time is cut from the clip, so the viewer never sees the page being prepared. Stills never show the cursor.
 
-What changes in the run: the pacing (glides, typing, a short pause after each action, about a second per step),
+What changes in the run: the pacing (short glides and typing, under a second per step; since v0.14 the rest after
+each action is added to the clip only, the scenario does not wait for it),
 and how a `fill` gets its value: the field is focused and typed into, and when typing does not end in the value
 (masked or date inputs) a plain fill finishes it, so the page ends where a fill would leave it. `click` is still
 Playwright's click, after the glide.
@@ -424,7 +432,9 @@ src/components/Foo.vue never rendered on /foo; seed the state that shows it (Rec
 
 A file that rendered on some routes but not others gets a note. Frames with `renderedFiles: null`
 (or frames from older versions) skip the check with a note. `renderCheck: "warn"` turns the failure
-into a note, `"off"` disables the check and the capture-time walk. `doctor` reports the mode as
+into a note, `"off"` disables the check and the capture-time walk. Since v0.14 a component that is mounted but hidden everywhere
+(`display: none`, `visibility: hidden`, such as a closed panel kept in the page) does not count as rendered: open it in
+a sidecar scenario. `doctor` reports the mode as
 the `renderCheck` capability.
 
 ## Flake controls
@@ -441,9 +451,10 @@ peer floor) logs `fixedTime ignored` once and carries on.
 solid magenta box in the still. The element keeps taking part in the layout, so nothing moves. A
 selector that matches nothing is ignored; one Playwright cannot parse is logged once and skipped.
 
-**Third-party blocking.** Requests to blocked hosts are aborted before the page navigates, so late
-trackers cannot change a still or add noise. Chromium's resulting `net::ERR_FAILED` "Failed to load
-resource" line is not counted as a console error. (A script that depends on the blocked one can
+**Third-party blocking.** Blocked hosts do not resolve in the capture browser, so late trackers cannot
+change a still or add noise. (Since v0.14; before, and still behind an HTTP proxy, requests are intercepted, which
+switches the browser's cache off and downloads every module of the app again for each capture.) Chromium's resulting
+"Failed to load resource" line is not counted as a console error. (A script that depends on the blocked one can
 still throw its own error, which does count.) The default `blockHosts` is analytics and trackers only:
 
 ```
@@ -570,17 +581,18 @@ Agents waited on captures that decided nothing: a shared component reaches hundr
 the whole batch, and `ready` and `finish` waited for all of it. Since v0.13 the claim screens go first and are
 reported as soon as they are captured.
 
-**Order.** A batch is captured in rounds. The claim screens (routes the claim names, then the sidecar scenarios with
-a still the claim names) are the first round; the watcher hashes the tree, records them and updates
-`status.json` before anything else is captured. The second round is the other headlines (changed pages, `params set`
-routes, changed sidecars), then the impact routes and the scenarios replayed for them. Impact routes run
-`focus.impactConcurrency` at a time (default: half the machine's cores, 1 to 4) as pages of one browser context; claim screens and
-headlines run one at a time, and a scenario never runs next to another capture (`login <role>` switches the shared
-session).
+**Order.** A batch is captured in rounds, and a round's frames are recorded as soon as it ends. The claimed routes are
+the first round, then each sidecar scenario with a still the claim names is a round of its own. They start before the
+rest of the batch is even worked out (v0.14): route pruning and filling other routes' params come later. Then come the other headlines (changed pages, `params set`
+routes, changed sidecars), then the impact routes and the scenarios replayed for them, at most `focus.maxScenarios` (default 3)
+of those per batch, without a recording: a shared component can reach more than a hundred scenarios of many seconds
+each. Routes run `focus.impactConcurrency` at a time (default: half the machine's cores, 1 to 4) as pages of one
+browser context; a scenario never runs next to another capture (`login <role>` switches the shared session).
 
-**Preemption.** The second round stops between captures as soon as new work is queued (a save, a claim that names a
+**Preemption.** What the claim does not name stops between captures as soon as new work is queued (a save, a claim that names a
 new screen, a claim request). What it did not start goes to the next batch, which captures its own claim screens
-first. Nothing is lost and nothing is captured twice; the log says
+first. A claimed capture is put off only when the new save changes what it shows; a scenario then stops at its
+next step instead of running to the end (v0.14). Nothing is lost; the log says
 `preempted: N capture(s) of this batch moved behind new work (claim screens first)`.
 
 **`ready --claim`** (also `status --wait --claim`) returns once every screen the claim names has a clean frame that
@@ -621,8 +633,10 @@ key nothing fills) or `unmatched` (a claim line that names neither a route nor a
 being captured, by tier.
 
 **`finish`** waits only for the headlines, never for impact routes, and a headline whose earlier frame carries to
-HEAD is not waited for either. While it waits it writes a claim request, so the claim screens jump ahead of impact
-routes the watcher is busy with. The wait is bounded by `finishWaitMs` (default 150 s), and it does not eat
+HEAD is not waited for either. It writes a claim request that lists the headlines without a frame, so those jump ahead
+of whatever the watcher is busy with; an idle watcher is asked too when the working tree is what HEAD has. The watcher
+says in `status.json` how much of what was asked for can still arrive (`askedLeft`): at 0 `finish` stops waiting, so a
+route that cannot be opened is reported at once, not after the full wait (v0.14). The wait is bounded by `finishWaitMs` (default 150 s), and it does not eat
 `finishBudgetMs` (default 25 s), which is for `finish`'s own work: reading frames, decisions, the replay video. When
 the wait runs out, the failure names what was missing:
 `capture still in progress after 150.0 s (waiting for /facilities/3; claim: 0/1 captured; impact: 31 queued)`.
@@ -635,6 +649,13 @@ screens it behaves like `"session"`, and says so in the log. At `finish` the imp
 `not re-captured after the backend change (backendScope "claim")`, not as failures. Use it when `backendGlobs`
 includes generated or broad files (`lang/**`).
 
+**What the proof says it does not show (v0.14).** A route the claim names needs a frame even when the diff does not
+lead to it; one the app does not have, or a `sidecar ...` line that matches no scenario, is a failure. Other claim lines
+that match nothing are a note. A route that redirected is marked with where it ended, and a redirect to a login page is
+an error whatever the login type. Console errors that the merge-base frame of the same headline logged too are a note,
+not a failure (it needs a before frame, and nothing else may be wrong with the page). Changed files that routes import
+but `screenGlobs` leaves out are named in a note, since nothing was captured for them.
+
 ## Before / after (v0.11)
 
 A still of the change is easier to judge next to the same screen without it. `npx visual-proof before` (after
@@ -646,7 +667,7 @@ HEAD:
 2. its own Vite on a free port, from the app's Vite config (`before.viteConfig`, else the first `vite.config.*`),
    with HMR off and `server.origin` set to `viteUrl`, so module URLs match the running app's;
 3. a browser whose requests to `viteUrl`'s host are answered by that server (the login hook excepted), against the
-   same backend, data and login. Sidecar stills replay the scenario as it is at HEAD.
+   same backend, data and login. Sidecar stills replay the scenario as it is at HEAD (on disk when gitignored).
 
 Frames go to their own timeline keyed by the merge-base tree; a sidecar's before frame also records a hash of the
 scenario, so an edited scenario needs a new `before`. `finish` then shows each headline as a two-column
@@ -663,7 +684,8 @@ empty diff, before any commit. Write the claim, start it in the background, and 
 critical path. A screen that already has a before frame at the merge-base tree is not captured again (by `before
 --claim` or by `before`; the merge-base does not move with your commits), and when all of them have one no server is
 started (`before /a at merge-base 1a2b3c4d: clean (captured earlier)`). Sidecars are replayed as committed; an
-uncommitted one is skipped with a note, or replayed as it is on disk with `--working-tree-sidecars`. A claim line
+gitignored one is replayed as it is on disk; any other uncommitted one is skipped with a note, or replayed from disk
+with `--working-tree-sidecars`. A claim line
 that names neither a route nor a sidecar still is noted. Because it does not diff anything, it is also the way to
 capture before frames on a branch with no commits of its own yet.
 

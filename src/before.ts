@@ -12,16 +12,17 @@ import { CONFIG_FILE_NAME, ConfigError, loadConfig, type Config } from './config
 import { EXIT } from './exit.js';
 import { claimPath, readClaim } from './decisions/claim.js';
 import { runFinish } from './finish.js';
-import { normalizeScreen, parseExpectations, scenarioHash, screenLabels } from './focus.js';
-import { headTree, showAtHead } from './git.js';
+import { normalizeScreen, parseExpectations, screenLabels } from './focus.js';
+import { headTree, ignoredFiles, showAtHead } from './git.js';
 import { ensureDirs, resolveDirs, statusFiles, type Dirs } from './paths.js';
 import { loadLayeredParams } from './resolve/param-tiers.js';
 import { hasParams } from './resolve/route-pattern.js';
-import { concretePath, joinUrl } from './resolve/routes.js';
-import { findSidecarFiles, gotoRouteKeys, parseSidecar, sidecarRoute } from './sidecar.js';
+import { concretePath, finalPath, joinUrl } from './resolve/routes.js';
+import { findSidecarFiles, gotoRouteKeys, parseSidecar, scenarioHash, sidecarRoute } from './sidecar.js';
 import { readStatusFile } from './status.js';
 import { describeError } from './text.js';
 import { Timeline } from './timeline.js';
+import { runPool } from './pool.js';
 import { triage } from './triage.js';
 
 const run = promisify(execFile);
@@ -60,6 +61,8 @@ export interface BeforeCapture {
   status: string;
   frameId?: string;
   error?: string;
+  /** v0.14: where the page ended, when the merge-base frontend redirected it. */
+  finalPath?: string;
   /** v0.13: the frame was captured by an earlier run at the same merge-base; nothing was captured now. */
   already?: boolean;
 }
@@ -124,13 +127,16 @@ export async function runBefore(config: Config, opts: BeforeOptions = {}): Promi
   };
 
   const timeline = new Timeline(path.join(dirs.scratchDir, BEFORE_SCRATCH), config.maxFrames);
-  // v0.13: a scenario's text, committed or (with workingTreeSidecars) as it is now; an uncommitted one is said, not skipped silently.
+  // v0.13: a scenario's text, committed or (with workingTreeSidecars) as it is now; an uncommitted one is said, not skipped
+  // silently. A gitignored one (v0.14) is never committed, so it is always replayed as it is now.
+  const local = await ignoredFiles(config.repoDir, scenarioFiles);
   const scenarios: Array<{ file: string; text: string }> = [];
   for (const file of scenarioFiles) {
-    const text = opts.workingTreeSidecars ? readFile(config, file) : await showAtHead(config.repoDir, file);
+    const onDisk = opts.workingTreeSidecars || local.has(file);
+    const text = onDisk ? readFile(config, file) : await showAtHead(config.repoDir, file);
     if (text === null) {
       result.notes.push(
-        opts.workingTreeSidecars ? `sidecar ${file}: cannot read it; skipped` : `sidecar ${file} is not committed; skipped (commit it, or use --working-tree-sidecars)`,
+        onDisk ? `sidecar ${file}: cannot read it; skipped` : `sidecar ${file} is not committed; skipped (commit or gitignore it, or use --working-tree-sidecars)`,
       );
       continue;
     }
@@ -141,14 +147,16 @@ export async function runBefore(config: Config, opts: BeforeOptions = {}): Promi
   const todoRoutes = routes.filter((route) => {
     const target = concrete(route.route);
     const frame = target === null ? undefined : (timeline.latestAtTree(target, base.tree) ?? timeline.latestAtTree(route.routeKey, base.tree));
-    if (frame) result.captures.push({ label: route.route, status: frame.status, frameId: frame.id, already: true });
-    return !frame;
+    // v0.14: a frame that was not clean (a spinner, an error while Vite was cold) is worth another try, not an answer.
+    if (frame?.status !== 'clean') return true;
+    result.captures.push({ label: route.route, status: frame.status, frameId: frame.id, already: true });
+    return false;
   });
   const todoScenarios = scenarios.filter(({ file, text }) => {
     const sidecar = parseSidecar(text, file);
     const hash = scenarioHash(text);
     const frames = sidecar.stills.map((still) => timeline.latestAtTree(sidecarRoute(file, still), base.tree));
-    if (sidecar.stills.length === 0 || frames.some((f) => !f || f.scenarioHash !== hash)) return true;
+    if (sidecar.stills.length === 0 || frames.some((f) => !f || f.status !== 'clean' || f.scenarioHash !== hash)) return true;
     sidecar.stills.forEach((still, i) => result.captures.push({ label: `sidecar ${sidecar.name} / ${still}`, status: frames[i]!.status, frameId: frames[i]!.id, already: true }));
     return false;
   });
@@ -167,15 +175,14 @@ export async function runBefore(config: Config, opts: BeforeOptions = {}): Promi
     browser = await (opts.launch ?? launchBrowser)(config, server);
     await browser.warm();
 
-    for (const route of todoRoutes) {
+    const captureRoute = async (route: (typeof todoRoutes)[number]): Promise<BeforeCapture> => {
       const label = route.route;
       const target = concrete(route.route);
       if (target === null) {
-        result.captures.push({ label, status: 'skipped', error: 'route params unfilled at HEAD too' });
-        continue;
+        return { label, status: 'skipped', error: 'route params unfilled at HEAD too' };
       }
       try {
-        const shot = await browser.capture(joinUrl(config.appUrl, target));
+        const shot = await browser!.capture(joinUrl(config.appUrl, target));
         const verdict = triage(shot.signals);
         const frame = timeline.append(
           {
@@ -189,14 +196,21 @@ export async function runBefore(config: Config, opts: BeforeOptions = {}): Promi
             status: verdict.status,
             reasons: verdict.reasons,
             renderedFiles: shot.renderedFiles ?? null,
+            ...finalPath(joinUrl(config.appUrl, target), shot.finalUrl),
           },
           shot.png,
         );
-        result.captures.push({ label, status: frame.status, frameId: frame.id });
+        return { label, status: frame.status, frameId: frame.id, ...finalPath(joinUrl(config.appUrl, target), shot.finalUrl) };
       } catch (err) {
-        result.captures.push({ label, status: 'failed', error: describeError(err) });
+        return { label, status: 'failed', error: describeError(err) };
       }
-    }
+    };
+    // Side by side, reported in the order asked for.
+    const shots: BeforeCapture[] = [];
+    await runPool([...todoRoutes.entries()], config.focus.impactConcurrency, async ([i, route]) => {
+      shots[i] = await captureRoute(route);
+    });
+    result.captures.push(...shots);
 
     for (const { file, text } of todoScenarios) {
       if (!browser.runScenario) continue;
@@ -309,11 +323,14 @@ export async function startDevServer(config: Config, base: MergeBase, dirs: Dirs
       "import { loadConfigFromFile, mergeConfig } from 'vite';",
       'export default async (env) => {',
       `  const loaded = await loadConfigFromFile(env, ${JSON.stringify(viteConfig)});`,
+      // Requests keep the app's dev host name, which Vite answers only when it is allowed.
+      '  const allowed = loaded?.config?.server?.allowedHosts;',
+      `  const allowedHosts = allowed === true ? {} : { allowedHosts: [${JSON.stringify(new URL(config.viteUrl).hostname)}] };`,
       '  return mergeConfig(loaded?.config ?? {}, {',
       `    cacheDir: ${JSON.stringify(path.join(worktree, '.vite-before'))},`,
       '    clearScreen: false,',
       // The linked node_modules resolve to the checkout's real path, outside the worktree.
-      `    server: { host: '127.0.0.1', port: ${port}, strictPort: true, hmr: false, origin: ${JSON.stringify(origin)}, fs: { allow: ${JSON.stringify([worktree, config.repoDir])} } },`,
+      `    server: { host: '127.0.0.1', port: ${port}, strictPort: true, hmr: false, origin: ${JSON.stringify(origin)}, fs: { allow: ${JSON.stringify([worktree, config.repoDir])} }, ...allowedHosts },`,
       '  });',
       '};',
       '',
@@ -388,7 +405,7 @@ async function waitForServer(port: number, child: ChildProcess, timeoutMs: numbe
     for (const scheme of ['https', 'http']) {
       if (await answers(`${scheme}://127.0.0.1:${port}/@vite/client`)) return `${scheme}://127.0.0.1:${port}`;
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`the merge-base Vite did not answer within ${Math.round(timeoutMs / 1000)} s; see ${logFile}`);
 }
@@ -455,7 +472,7 @@ export async function beforeCommand(ctx: BeforeCommandContext): Promise<number> 
     out(`${JSON.stringify(result, null, 2)}\n`);
   } else {
     const at = result.base ? ` at merge-base ${result.base.commit.slice(0, 8)}` : '';
-    for (const c of result.captures) out(`before ${c.label}${at}: ${c.status}${c.error ? ` (${c.error})` : ''}${c.already ? ' (captured earlier)' : ''}\n`);
+    for (const c of result.captures) out(`before ${c.label}${at}: ${c.status}${c.error ? ` (${c.error})` : ''}${c.finalPath ? ` (redirected to ${c.finalPath})` : ''}${c.already ? ' (captured earlier)' : ''}\n`);
     for (const note of result.notes) out(`note: ${note}\n`);
   }
   if (result.error) {

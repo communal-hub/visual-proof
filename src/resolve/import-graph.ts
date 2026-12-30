@@ -20,6 +20,8 @@ export interface ImportGraph {
   /** Repo-relative POSIX file -> sorted route patterns that (transitively) render it. */
   fileToRoutes: Map<string, string[]>;
   routes: RouteInfo[];
+  /** v0.14: file -> the files that import it (directly). Absent on hand-made graphs. */
+  importers?: Map<string, string[]>;
   /** Human-readable notes about imports or components the graph could not follow. */
   unresolved: string[];
 }
@@ -55,6 +57,21 @@ export async function buildImportGraph(options: ImportGraphOptions): Promise<Imp
   return graph.build();
 }
 
+/** Every file that imports `file`, directly or through others. */
+export function importersOf(graph: ImportGraph, file: string): Set<string> {
+  const seen = new Set<string>();
+  const queue = [file];
+  while (queue.length > 0) {
+    const next = queue.pop()!;
+    for (const importer of graph.importers?.get(next) ?? []) {
+      if (seen.has(importer)) continue;
+      seen.add(importer);
+      queue.push(importer);
+    }
+  }
+  return seen;
+}
+
 class GraphBuilder {
   private readonly unresolved = new Set<string>();
   private readonly importsCache = new Map<string, ModuleImport[]>();
@@ -78,7 +95,9 @@ class GraphBuilder {
     for (const [file, paths] of [...sets].sort(([a], [b]) => (a < b ? -1 : 1))) {
       fileToRoutes.set(file, [...paths].sort());
     }
-    return { fileToRoutes, routes, unresolved: [...this.unresolved].sort() };
+    const importers = new Map<string, string[]>();
+    for (const [file, deps] of this.depsCache) for (const dep of deps) importers.set(dep, [...(importers.get(dep) ?? []), file]);
+    return { fileToRoutes, routes, importers, unresolved: [...this.unresolved].sort() };
   }
 
   // ---- route files ---------------------------------------------------------

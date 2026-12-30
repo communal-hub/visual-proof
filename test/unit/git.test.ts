@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { changedFiles, changeSet, headCommit, headTree, treeBlobs, workingTreeHash } from '../../src/git.js';
+import { changedFiles, changeSet, headCommit, headTree, ignoredFiles, showManyAtHead, treeBlobs, workingTreeHash } from '../../src/git.js';
 import { blobId } from '../../src/trigger/fs-watch.js';
 import { commitAll, git, initRepo, tmpDir, write } from './helpers.js';
 
@@ -15,6 +15,20 @@ beforeEach(() => {
   write(repo, 'src/b.vue', '<template/>\n');
   write(repo, '.gitignore', 'ignored/\n*.log\n');
   commitAll(repo, 'initial');
+});
+
+describe('ignoredFiles', () => {
+  it('names ignored untracked files only, relative to the directory it is asked from', async () => {
+    write(repo, 'ignored/a.vp', 'x');
+    write(repo, 'ignored/tracked.vp', 'x');
+    write(repo, 'ignored/unasked.vp', 'x');
+    write(repo, 'plain.vp', 'x');
+    write(repo, 'src/ignored/[b].vp', 'x');
+    git(repo, 'add', '-f', 'ignored/tracked.vp');
+    expect(await ignoredFiles(repo, ['ignored/a.vp', 'ignored/tracked.vp', 'plain.vp', 'gone.vp'])).toEqual(new Set(['ignored/a.vp']));
+    expect(await ignoredFiles(path.join(repo, 'src'), ['ignored/[b].vp'])).toEqual(new Set(['ignored/[b].vp']));
+    expect(await ignoredFiles(repo, [])).toEqual(new Set());
+  });
 });
 
 describe('workingTreeHash', () => {
@@ -287,5 +301,19 @@ describe('treeBlobs', () => {
     const repo = initRepo();
     expect((await treeBlobs(repo, 'not-a-tree')).size).toBe(0);
     expect((await treeBlobs(repo, 'f'.repeat(40))).size).toBe(0);
+  });
+});
+
+describe('showManyAtHead', () => {
+  it('reads files at HEAD in one go: empty, multi-byte and nested ones, not the working copy, and leaves out missing ones', async () => {
+    const dir = initRepo();
+    write(dir, 'sub/a b.vp', 'goto /é\n\nstill x');
+    write(dir, 'sub/empty.vp', '');
+    write(dir, 'sub/c.vp', 'c\n');
+    commitAll(dir, 'x');
+    write(dir, 'sub/c.vp', 'edited\n');
+    const texts = await showManyAtHead(path.join(dir, 'sub'), ['a b.vp', 'gone.vp', 'empty.vp', 'c.vp']);
+    expect([...texts]).toEqual([['a b.vp', 'goto /é\n\nstill x'], ['empty.vp', ''], ['c.vp', 'c\n']]);
+    expect((await showManyAtHead(dir, [])).size).toBe(0);
   });
 });

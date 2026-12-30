@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import type { FocusConfig } from './config.js';
 import { directlyTouches } from './decisions/prune.js';
 import type { ImportGraph } from './resolve/import-graph.js';
@@ -79,11 +78,6 @@ export function selectHeadlines<T extends FocusRoute>(routes: T[], input: FocusI
 export function claimNames(key: string, claimScreens: string[]): boolean {
   const target = normalizeScreen(key);
   return claimScreens.some((screen) => normalizeScreen(screen) === target);
-}
-
-/** Stable hash of a sidecar's text, kept on its before frames. */
-export function scenarioHash(text: string): string {
-  return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
 }
 
 /** `<screen>: <what must be visible>` lines of the claim, keyed by screen; bullets and numbering are tolerated. */

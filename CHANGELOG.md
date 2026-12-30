@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+- Sidecar scenarios no longer have to be committed: ignore `.visual-proof/` whole. `finish` reads a gitignored
+  scenario from disk and expects it when the claim names one of its stills or it visits an expected route; it is a
+  headline when claimed or saved in this watcher session. `before` replays it as it is on disk without a flag.
+- Sidecar frames record a hash of the scenario they ran. The tree hash does not cover a gitignored file, so once the
+  scenario changes its earlier frames no longer count, for `ready --claim` and for `finish`.
+- Committed scenarios work as before. One that is neither committed nor ignored is still not expected by `finish`.
+
+### Faster
+
+- Claimed screens are captured before the rest of a batch is worked out, side by side, and every frame is recorded as
+  soon as its round ends. Each claimed scenario is its own round, so one finished scenario no longer waits for the next.
+- `finish` lists the headlines it is missing in its request to the watcher and stops waiting once none of them can still
+  arrive (`askedLeft` in `status.json`), instead of waiting `finishWaitMs` out behind unrelated captures or for a route
+  whose params nothing fills. It asks an idle watcher too.
+- New `focus.maxScenarios` (default 3): scenarios the claim does not name that are replayed per batch. They are not
+  recorded as clips; naming a still in the claim later replays its scenario with one.
+- A save stops the captures it makes outdated, a running scenario included (at its next step).
+- Blocked hosts are blocked by the browser's resolver, not by request interception, which switched the HTTP cache off.
+  `before` reaches the merge-base server the same way when it speaks the same scheme as the dev server.
+- Recorded scenarios move and type faster, and the rest after each action exists in the clip only.
+- A saved `.ts` or `.js` module no longer waits the full 500 ms for an HMR message: the importer's update counts.
+- `finish` reads committed scenarios in one git process. `before` captures routes side by side, and captures a before
+  frame that was not clean again.
+
+### More accurate
+
+- A claimed route needs a frame even when the diff does not lead to it. A claimed route or scenario that does not exist
+  is a failure; it was dropped silently.
+- Redirects are recorded and shown in the proof; a redirect to a login page is an error for every login type.
+- A changed component that is mounted but hidden no longer counts as rendered.
+- Console errors that the merge-base frame logged too are a note, not a failure.
+- Changed files used by routes but outside `screenGlobs` are named in a note.
+- A route's newest frame is evicted last, so a claimed screen captured early survives a long session.
+- "Failed to load resource" console errors say which address failed.
+
 ## 0.13.0
 
 Visual proof stops being the bottleneck of an agent run. In 10 Devin ticket sessions on v0.11/v0.12 it took about

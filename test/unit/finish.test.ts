@@ -6,7 +6,7 @@ import { finishCommand, routeSlug, runFinish, type FinishResult } from '../../sr
 import { headTree } from '../../src/git.js';
 import type { Dirs } from '../../src/paths.js';
 import type { ImportGraph } from '../../src/resolve/import-graph.js';
-import { sidecarRoute } from '../../src/sidecar.js';
+import { scenarioHash, sidecarRoute } from '../../src/sidecar.js';
 import { setSessionParams } from '../../src/resolve/session-params.js';
 import { Timeline, type NewFrame } from '../../src/timeline.js';
 import type { FrameStatus } from '../../src/triage.js';
@@ -1304,6 +1304,86 @@ describe('sidecar scenarios in finish', () => {
     expect((await finishSc()).routes.map((r) => r.via)).toEqual(['screen']);
   });
 
+  describe('gitignored (v0.14)', () => {
+    const BODY = 'goto /a\nstill modal\n';
+    const claim = (text: string) => write(dirs.statusDir, 'claim.md', text);
+    const localFrame = (body = BODY, extra: Partial<NewFrame> & { tree?: string } = {}) => stillFrame('modal', 'clean', { scenarioHash: scenarioHash(body), ...extra });
+    const stills = (result: FinishResult) => result.routes.filter((r) => r.via === 'sidecar').map((r) => [r.route, r.role, r.headlineReason]);
+    beforeEach(() => {
+      write(repo, '.gitignore', '.visual-proof/\n');
+      scenario(BODY);
+    });
+
+    it('is proven without being committed when the claim names its still, even if no expected route is visited', async () => {
+      editAndCommit('src/pages/Home.vue');
+      claim('- sidecar refund / modal: the modal\n');
+      expect((await finishSc()).failures).toContain(`sidecar ${SC} still modal: no frame at HEAD`);
+      await frame('/');
+      await localFrame();
+      const result = await finishSc();
+      expect(result.failures).toEqual([]);
+      expect(stills(result)).toEqual([[sidecarRoute(SC, 'modal'), 'headline', 'claim']]);
+      expect(result.notes).toContain(`sidecar ${SC}: named by the claim (gitignored)`);
+      expect(git(repo, 'ls-files', '.visual-proof')).toBe('');
+    });
+
+    it('a frame of an older version of the file does not count, at the same tree or carried', async () => {
+      editAndCommit('src/pages/A.vue');
+      claim('- sidecar refund / modal: the modal\n');
+      await frame('/a');
+      await localFrame();
+      scenario('goto /a\nclick [x]\nstill modal\n'); // the tree does not move
+      const failure = `sidecar ${SC} still modal: no frame at HEAD (the scenario changed since its last frame)`;
+      expect((await finishSc()).failures).toEqual([failure]);
+      write(repo, 'README.md', 'x\n');
+      commitAll(repo, 'unrelated');
+      expect((await finishSc()).failures).toEqual([failure]);
+    });
+
+    it('is a headline when saved this session, impact when only visited, and left out when neither visited nor claimed', async () => {
+      write(repo, '.visual-proof/sidecars/other.vp', 'goto /c\nstill c\n');
+      editAndCommit('src/pages/A.vue');
+      await frame('/a');
+      await localFrame(BODY, { trigger: 'screen' });
+      expect(stills(await finishSc())).toEqual([[sidecarRoute(SC, 'modal'), 'impact', undefined]]);
+      write(dirs.statusDir, 'status.json', JSON.stringify({ sessionId: 's-now', state: 'stopped' }));
+      await localFrame(BODY, { sessionId: 's-now' });
+      expect(stills(await finishSc())).toEqual([[sidecarRoute(SC, 'modal'), 'headline', 'sidecar']]);
+    });
+
+    it('a claimed still is expected even when no changed file is a screen; without the claim there is nothing to prove', async () => {
+      claim('- sidecar refund / modal: the modal\n');
+      commitAll(repo, 'ignore');
+      git(repo, 'branch', '-f', 'main', 'HEAD');
+      write(repo, 'src/useRefund.ts', 'export {};\n');
+      commitAll(repo, 'composable');
+      expect((await finishSc()).failures).toEqual([`sidecar ${SC} still modal: no frame at HEAD`]);
+      await localFrame();
+      expect(await finishSc()).toMatchObject({ ok: true, noScreenChanges: false, failures: [] });
+      claim('- /a: the page\n');
+      expect(await finishSc()).toMatchObject({ ok: true, noScreenChanges: true });
+    });
+
+    it('a claimed scenario that does not parse fails', async () => {
+      scenario('goto /a\nclik x\nstill modal\n');
+      editAndCommit('src/pages/A.vue');
+      claim('- sidecar refund / modal: the modal\n');
+      await frame('/a');
+      expect((await finishSc()).failures.join()).toContain(`sidecar ${SC}:2: unknown verb`);
+    });
+
+    it('a tracked file that matches .gitignore is still read from HEAD', async () => {
+      git(repo, 'add', '-f', SC);
+      editAndCommit('src/pages/A.vue');
+      scenario('goto /a\nstill edited\n'); // not committed
+      await frame('/a');
+      await stillFrame('modal');
+      const result = await finishSc();
+      expect(result.failures).toEqual([]);
+      expect(stills(result)).toEqual([[sidecarRoute(SC, 'modal'), 'headline', 'sidecar']]);
+    });
+  });
+
   it('only a deleted sidecar changed: nothing to prove', async () => {
     scenario('goto /a\nstill modal\n');
     commitAll(repo, 'add');
@@ -1573,5 +1653,98 @@ describe('carrying frames forward (an earlier clean frame stands when nothing it
         expect.stringContaining(`sidecar ${SC} still modal: no frame at HEAD (the last clean frame, at tree ${t0.slice(0, 8)}, is stale: src/pages/A.vue changed since)`),
       ]);
     });
+  });
+});
+
+describe('v0.14: waiting only for what can still come', () => {
+  const requestFile = () => path.join(dirs.statusDir, 'claim-request.json');
+  const readRequest = () => JSON.parse(fs.readFileSync(requestFile(), 'utf8'));
+  const writeStatus = (extra: Record<string, unknown>): void => {
+    fs.mkdirSync(dirs.statusDir, { recursive: true });
+    fs.writeFileSync(path.join(dirs.statusDir, 'status.json'), JSON.stringify({ state: 'capturing', sessionId: 's-test', pid: process.pid, pending: true, lastEventAt: null, askedLeft: 1, ...extra }));
+  };
+
+  it('lists the headlines without a frame in its request, and stops once the watcher answered with nothing left, however long its queue', async () => {
+    editAndCommit('src/pages/A.vue');
+    writeStatus({});
+    setTimeout(() => writeStatus({ askedLeft: 0, remaining: { claim: 0, headline: 0, impact: 90 }, claim: { request: readRequest().rev } }), 150);
+    const t0 = Date.now();
+    const result = await finish({ pollMs: 15, waitMs: 10_000 });
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(readRequest()).toMatchObject({ from: 'finish', routes: ['/a'] });
+    expect(result.failures).toEqual(['no frame at HEAD for /a']);
+  });
+
+  it('asks an idle watcher too when the working tree is what HEAD has, and takes the frame', async () => {
+    editAndCommit('src/pages/A.vue');
+    writeStatus({ state: 'ready', pending: false, askedLeft: 0 });
+    setTimeout(() => void frame('/a'), 150);
+    expect((await finish({ pollMs: 15, waitMs: 10_000 })).ok).toBe(true);
+    write(repo, 'src/pages/C.vue', 'dirty'); // now a capture could not be at HEAD
+    editAndCommit('src/pages/A.vue');
+    write(repo, 'src/pages/C.vue', 'dirty again');
+    fs.rmSync(requestFile());
+    await finish({ pollMs: 15, waitMs: 500 });
+    expect(fs.existsSync(requestFile())).toBe(false);
+  });
+});
+
+describe('v0.14: a proof says what it does not show', () => {
+  const claim = (text: string): void => {
+    fs.mkdirSync(dirs.statusDir, { recursive: true });
+    fs.writeFileSync(path.join(dirs.statusDir, 'claim.md'), text);
+  };
+
+  it('needs a frame for a claimed route the diff does not lead to, and fails on one the app does not have', async () => {
+    editAndCommit('src/pages/A.vue');
+    await frame('/a');
+    claim('- /c: the list\n- /nope: a page\n- sidecar ghost / open: a modal\n- Note: just prose\n');
+    const result = await finish();
+    expect(result.failures).toEqual([
+      'the claim names /nope, which is not a route of the app; fix the claim, or add the route to staticRoutes',
+      'the claim names "sidecar ghost / open", but no scenario at HEAD has that name or still',
+      'no frame at HEAD for /c',
+    ]);
+    expect(result.notes).toContainEqual(expect.stringContaining('nothing was checked for them: "Note"'));
+    await frame('/c');
+    claim('- /c: the list\n');
+    expect(await finish()).toMatchObject({ ok: true });
+  });
+
+  it('shows where a route redirected to', async () => {
+    editAndCommit('src/pages/A.vue');
+    await frame('/a', 'clean', { finalPath: '/c' });
+    const result = await finish();
+    expect(result.routes[0]!.redirectedTo).toBe('/c');
+    expect(result.proofBlock).toContain('redirected to `/c`');
+  });
+
+  it('does not count a hidden component as shown', async () => {
+    editAndCommit('src/pages/A.vue');
+    await frame('/a', 'clean', { renderedFiles: ['src/pages/A.vue'], hiddenFiles: ['src/pages/A.vue'] });
+    expect((await finish()).failures).toEqual([expect.stringContaining('src/pages/A.vue is on /a but hidden')]);
+  });
+
+  it('does not hold console errors against a change when the merge-base logged the same ones, only those', async () => {
+    editAndCommit('src/pages/A.vue');
+    const baseTree = git(repo, 'rev-parse', 'main^{tree}').trim();
+    const before = new Timeline(path.join(dirs.scratchDir, 'before'), 50);
+    const bad = (message: string) => ({ reasons: [`console error: ${message}`], onlyConsoleErrors: true as const });
+    before.append({ sessionId: 'b', route: '/a', routeKey: '/a', at: new Date().toISOString(), treeHash: baseTree, trigger: 'before' as never, status: 'error', ...bad('GET /x/12 failed') }, Buffer.from('b'));
+    await frame('/a', 'error', bad('GET /x/99 failed'));
+    const same = await finish();
+    expect(same.failures).toEqual([]);
+    expect(same.notes).toContainEqual(expect.stringContaining('also logged at the merge-base'));
+    await frame('/a', 'error', bad('undefined is not a function'));
+    expect((await finish()).failures).toEqual([expect.stringContaining('/a final frame is error')]);
+  });
+
+  it('says when a changed file that routes use is outside screenGlobs', async () => {
+    write(repo, 'src/api.ts', 'export {}\n');
+    commitAll(repo, 'api');
+    const g = graph({ 'src/api.ts': ['/a', '/c'] });
+    const result = await finish({ buildGraph: async () => g });
+    expect(result).toMatchObject({ ok: true, noScreenChanges: true });
+    expect(result.notes).toContainEqual(expect.stringContaining('src/api.ts (2 routes)'));
   });
 });

@@ -54,10 +54,17 @@ export interface Frame {
    */
   clip?: string;
   /**
-   * Before frames of sidecar stills only: hash of the scenario text the run used, so an edited scenario's old
-   * before frame is not shown beside a still the new one took.
+   * Sidecar frames only: hash of the scenario text the run used. An edited scenario's old before frame is not shown
+   * beside a still the new one took, and a frame of a gitignored scenario (which no tree hash covers) is stale once
+   * its file changes. Absent on HEAD frames from before v0.14.
    */
   scenarioHash?: string;
+  /** v0.14: those of `renderedFiles` that were mounted but not displayed (a closed panel kept in the page). */
+  hiddenFiles?: string[];
+  /** v0.14: the frame is an error for its console errors alone (see `triage`). */
+  onlyConsoleErrors?: true;
+  /** v0.14: the path the page ended on, when it is not the one that was asked for (a redirect). */
+  finalPath?: string;
   /** Path of the PNG relative to the scratch dir. */
   png: string;
 }
@@ -147,13 +154,21 @@ export class Timeline {
     const excess = records.length - this.maxFrames;
     if (excess <= 0) return;
 
+    // Oldest first, but a route's newest frame stays while an older one of another route can go (v0.14): it may be the
+    // only proof `finish` has of a screen captured early in a long session.
+    const newest = new Map(records.map((r) => [r.route, r.id]));
+    const order = [...records.filter((r) => newest.get(r.route) !== r.id), ...records.filter((r) => newest.get(r.route) === r.id)];
+    const gone = new Set(order.slice(0, excess).map((r) => r.id));
+    const dropped = records.filter((r) => gone.has(r.id));
+    const keptRecords = records.filter((r) => !gone.has(r.id));
+
     const tempPath = `${this.indexPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tempPath, records.slice(excess).map((r) => `${JSON.stringify(r)}\n`).join(''));
+    fs.writeFileSync(tempPath, keptRecords.map((r) => `${JSON.stringify(r)}\n`).join(''));
     fs.renameSync(tempPath, this.indexPath);
-    for (const old of records.slice(0, excess)) fs.rmSync(this.pngPath(old), { force: true });
+    for (const old of dropped) fs.rmSync(this.pngPath(old), { force: true });
     // A clip goes with the last frame that uses it.
-    const kept = new Set(records.slice(excess).map((r) => r.clip));
-    for (const old of records.slice(0, excess)) if (old.clip && !kept.has(old.clip)) this.dropClip(old.clip);
+    const kept = new Set(keptRecords.map((r) => r.clip));
+    for (const old of dropped) if (old.clip && !kept.has(old.clip)) this.dropClip(old.clip);
   }
 
   private readIndex(): Frame[] {

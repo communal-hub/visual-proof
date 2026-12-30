@@ -91,20 +91,27 @@ export interface ClaimRequest {
   rev: number;
   from: string;
   at: string;
+  /** v0.14: what else to capture with the claim screens (`finish`: headlines without a frame): route paths or keys, and sidecar files. */
+  routes?: string[];
+  sidecars?: string[];
+}
+
+function list(key: 'routes' | 'sidecars', value: unknown): Partial<ClaimRequest> {
+  return Array.isArray(value) && value.length > 0 ? { [key]: value.filter((v): v is string => typeof v === 'string') } : {};
 }
 
 export function readClaimRequest(file: string): ClaimRequest | null {
   const raw = readJsonObject(file);
   if (!raw || typeof raw.rev !== 'number' || !Number.isFinite(raw.rev)) return null;
-  return { rev: raw.rev, from: typeof raw.from === 'string' ? raw.from : 'unknown', at: typeof raw.at === 'string' ? raw.at : '' };
+  return { rev: raw.rev, from: typeof raw.from === 'string' ? raw.from : 'unknown', at: typeof raw.at === 'string' ? raw.at : '', ...list('routes', raw.routes), ...list('sidecars', raw.sidecars) };
 }
 
 /** Write a new request and return its rev (always above the previous one), or 0 when it cannot be written. */
-export function requestClaimCapture(file: string, from: string, now = Date.now()): number {
+export function requestClaimCapture(file: string, from: string, now = Date.now(), wanted: Pick<ClaimRequest, 'routes' | 'sidecars'> = {}): number {
   const previous = readClaimRequest(file)?.rev ?? 0;
   const rev = Math.max(previous + 1, now);
   try {
-    writeFileAtomic(file, `${JSON.stringify({ rev, from, at: new Date(now).toISOString() } satisfies ClaimRequest)}\n`);
+    writeFileAtomic(file, `${JSON.stringify({ rev, from, at: new Date(now).toISOString(), ...wanted } satisfies ClaimRequest)}\n`);
   } catch {
     return 0; // no status dir (no watcher to ask) or not writable: asking is a convenience, never a failure
   }

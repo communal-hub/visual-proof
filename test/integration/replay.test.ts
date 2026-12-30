@@ -26,11 +26,12 @@ beforeAll(async () => {
   await h.waitForFrame((e) => e.frame.route === sidecarRoute(modal, 'modal-open'), 30_000, { from: 0 });
   await h.waitForFrame((e) => e.frame.route === sidecarRoute(form, 'step-2'), 30_000, { from: 0 });
   // Editing the page replays the page route and both scenarios: more frames for the video, all at the final tree.
-  // The page and both scenarios arrive in one batch, so look back from before the edit.
+  // Each scenario is recorded as it ends, so wait for both; look back from before the edit.
   const from = h.frames.length;
   h.edit('src/pages/Interact.vue', (s) => s.replace('<h1>Interact</h1>', '<h1>Interact (replay)</h1>'));
   await h.waitForFrame((e) => e.frame.route === INTERACT && e.signals.text.includes('Interact (replay)'), 30_000, { from });
   await h.waitForFrame((e) => e.frame.route === sidecarRoute(form, 'step-2') && e.signals.text.includes('Interact (replay)'), 30_000, { from });
+  await h.waitForFrame((e) => e.frame.route === sidecarRoute(modal, 'modal-open') && e.signals.text.includes('Interact (replay)'), 30_000, { from });
   tree = h.commitAll('interactions');
   sessionFrames = h.timeline().list({ sessionId: h.watch!.sessionId }).length;
 });

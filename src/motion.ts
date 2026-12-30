@@ -128,9 +128,9 @@ export interface Point {
 /** Pause between two mouse moves of a glide (about one 60 Hz frame). */
 export const GLIDE_STEP_MS = 16;
 
-/** How long a glide over `distance` px takes: quick for short hops, never a crawl for long ones. */
+/** How long a glide over `distance` px takes: quick, since the scenario really waits for it (v0.14; it was 280 to 900 ms). */
 export function glideMs(distance: number): number {
-  return Math.round(Math.min(900, Math.max(280, 220 + distance * 0.55)));
+  return Math.round(Math.min(400, Math.max(160, 120 + distance * 0.3)));
 }
 
 const easeInOut = (t: number): number => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
@@ -148,12 +148,12 @@ export function glidePath(from: Point, to: Point): Point[] {
   return points;
 }
 
-/** Delay between typed characters: the whole value takes about a second, within human-looking bounds. */
+/** Delay between typed characters: the whole value takes under half a second, within readable bounds. */
 export function typingDelayMs(length: number): number {
-  return Math.round(Math.min(70, Math.max(15, 1100 / Math.max(1, length))));
+  return Math.round(Math.min(40, Math.max(4, 450 / Math.max(1, length))));
 }
 
-/** Extra pause after a click, fill or key press while recording, so the viewer sees the page react. */
+/** How long the clip rests after a click, fill or key press, so the viewer sees the page react. Clip time only (v0.14). */
 export const ACTION_PAUSE_MS = 350;
 
 // ---- the clip ----------------------------------------------------------------------
@@ -312,6 +312,13 @@ export class ScreenRecorder {
     if (this.pausedAt === null) return;
     this.pauses.push({ from: this.pausedAt, to: Date.now() + RESUME_MARGIN_MS, holdMs });
     this.pausedAt = null;
+  }
+
+  /** Rest on the current picture for `ms` of clip time, without waiting. */
+  hold(ms: number): void {
+    if (this.pausedAt !== null) return;
+    const at = Math.max(Date.now(), this.pauses.at(-1)?.to ?? 0);
+    this.pauses.push({ from: at, to: at, holdMs: ms });
   }
 
   /**

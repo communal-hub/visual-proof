@@ -19,6 +19,11 @@ export interface TriageSignals {
 export interface TriageResult {
   status: FrameStatus;
   reasons: string[];
+  /**
+   * v0.14: set when console errors are all that is wrong with the page: `finish` does not hold them against a change when
+   * the page logged the same ones at the merge-base.
+   */
+  onlyConsoleErrors?: true;
 }
 
 const MAX_REASON_LENGTH = 200;
@@ -33,7 +38,10 @@ export function triage(signals: TriageSignals): TriageResult {
   if (signals.httpStatus !== null && signals.httpStatus >= 500) errors.push(`HTTP ${signals.httpStatus}`);
   for (const message of signals.consoleErrors) errors.push(`console error: ${clip(message)}`);
   for (const message of signals.pageErrors) errors.push(`page error: ${clip(message)}`);
-  if (errors.length > 0) return { status: 'error', reasons: errors };
+  if (errors.length > 0) {
+    const only = errors.length === signals.consoleErrors.length && triage({ ...signals, consoleErrors: [] }).status === 'clean';
+    return { status: 'error', reasons: errors, ...(only ? { onlyConsoleErrors: true as const } : {}) };
+  }
 
   if (!signals.appRootPresent) return { status: 'blank', reasons: ['app root not found'] };
   if (signals.appRootChildCount === 0) return { status: 'blank', reasons: ['app root has no element children'] };

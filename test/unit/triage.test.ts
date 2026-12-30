@@ -43,7 +43,14 @@ describe('triage', () => {
     expect(triage({ ...healthy, consoleErrors: ['boom'] })).toEqual({
       status: 'error',
       reasons: ['console error: boom'],
+      onlyConsoleErrors: true,
     });
+  });
+
+  it('says when console errors are all that is wrong (v0.14)', () => {
+    expect(triage({ ...healthy, consoleErrors: ['a'], pageErrors: ['b'] }).onlyConsoleErrors).toBeUndefined();
+    expect(triage({ ...healthy, consoleErrors: ['a'], appRootChildCount: 0 }).onlyConsoleErrors).toBeUndefined();
+    expect(triage({ ...healthy, consoleErrors: ['a'], visibleSpinnerCount: 1 }).onlyConsoleErrors).toBeUndefined();
   });
 
   it('rule 2: page errors are an error', () => {

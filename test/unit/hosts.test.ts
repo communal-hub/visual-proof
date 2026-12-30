@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compileHostGlob, hostBlocker } from '../../src/hosts.js';
+import { compileHostGlob, hostBlocker, hostResolverRules } from '../../src/hosts.js';
 import { DEFAULT_BLOCK_HOSTS } from '../../src/config.js';
 
 describe('compileHostGlob', () => {
@@ -63,5 +63,16 @@ describe('hostBlocker', () => {
 
   it('blocks nothing with an empty list', () => {
     expect(blocker({ blockHosts: [] })('https://www.google-analytics.com/')).toBe(false);
+  });
+});
+
+describe('hostResolverRules', () => {
+  const own = { blockHosts: ['*.sentry.io'], allowHosts: [], ownUrls: ['http://localhost:5173'] };
+  it('blocks a host and its subdomains, never the app itself, and is empty with nothing to block', () => {
+    expect(hostResolverRules(own)).toBe('MAP localhost localhost, MAP sentry.io ~NOTFOUND, MAP *.sentry.io ~NOTFOUND');
+    expect(hostResolverRules({ ...own, blockHosts: [] })).toBe('');
+  });
+  it('allowHosts win, and the merge-base server stands in for the dev server first', () => {
+    expect(hostResolverRules({ ...own, allowHosts: ['ok.sentry.io'] }, { from: 'localhost:5173', to: '127.0.0.1:9' })).toMatch(/^MAP localhost:5173 127\.0\.0\.1:9, .*EXCLUDE ok\.sentry\.io, MAP sentry\.io/);
   });
 });

@@ -84,9 +84,18 @@ describe('before --claim (v0.13)', () => {
     claim('- sidecar new / fresh: x\n');
     const committed = await before();
     expect(scenarios).toEqual([]);
-    expect(committed.notes).toContain('sidecar .visual-proof/sidecars/new.vp is not committed; skipped (commit it, or use --working-tree-sidecars)');
+    expect(committed.notes).toContain('sidecar .visual-proof/sidecars/new.vp is not committed; skipped (commit or gitignore it, or use --working-tree-sidecars)');
     await before({ workingTreeSidecars: true });
     expect(scenarios).toEqual(['.visual-proof/sidecars/new.vp']);
+  });
+
+  it('replays a gitignored sidecar as it is on disk, without a flag', async () => {
+    write(repo, '.git/info/exclude', '.visual-proof/\n');
+    write(repo, '.visual-proof/sidecars/new.vp', 'goto /a\nstill fresh\n');
+    claim('- sidecar new / fresh: x\n');
+    const result = await before();
+    expect(scenarios).toEqual(['.visual-proof/sidecars/new.vp']);
+    expect(result.notes.join('\n')).not.toContain('not committed');
   });
 
   it('says so when there is no claim, and when it names no screens', async () => {

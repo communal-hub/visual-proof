@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CaptureResult, CaptureSignals, Capturer, LinkPage, PrimeResult, ScenarioPlan, ScenarioResult } from '../../src/browser.js';
 import type { JsonResponse } from '../../src/resolve/param-sources.js';
 import { parseConfig, type Config } from '../../src/config.js';
@@ -1754,7 +1754,7 @@ describe('focus before the claim names a screen (v0.12)', () => {
   };
   const claimFile = () => path.join(dirs.statusDir, 'claim.md');
   const startFocus = () => {
-    config = { ...config, routeParams: { '/facilities/:id': '/facilities/3' }, focus: { mode: 'claim', maxImpact: 1, impactConcurrency: 1 } };
+    config = { ...config, routeParams: { '/facilities/:id': '/facilities/3' }, focus: { mode: 'claim', maxImpact: 1, maxScenarios: 3, impactConcurrency: 1 } };
     return start({ buildGraph: async () => focusGraph });
   };
   const paths = () => capturer.urls.map((u) => u.replace('http://app.test', ''));
@@ -1927,7 +1927,7 @@ describe('claim screens first (v0.13)', () => {
   const requestFile = () => path.join(dirs.statusDir, 'claim-request.json');
   const paths = () => capturer.urls.map((u) => u.replace('http://app.test', ''));
   const startClaim = (overrides: Partial<Config> = {}, focus: Partial<Config['focus']> = {}) => {
-    config = { ...config, ...overrides, focus: { mode: 'claim', maxImpact: 40, impactConcurrency: 1, ...focus } };
+    config = { ...config, ...overrides, focus: { mode: 'claim', maxImpact: 40, maxScenarios: 3, impactConcurrency: 1, ...focus } };
     return start({ buildGraph: async () => claimGraph });
   };
   const request = (): number => {
@@ -1952,7 +1952,7 @@ describe('claim screens first (v0.13)', () => {
     // At the first impact capture the claim round is recorded and ready; the impact routes are still queued.
     expect(seen[1]!.claim).toMatchObject({ ready: true, current: true, total: 1, captured: 1, screens: [{ screen: '/r9', kind: 'route', state: 'clean' }] });
     expect(seen[1]!.remaining).toMatchObject({ claim: 0, headline: 0, impact: 11 });
-    expect(seen[0]!.remaining).toMatchObject({ claim: 1, impact: 11 });
+    expect(seen[0]!.remaining).toMatchObject({ claim: 1, impact: 0 });
     expect(statusJson().remaining).toBeUndefined();
     expect(logText()).toContain('claim: 1/1 claim screen(s) ready at tree aaaaaaaa');
   });
@@ -2148,6 +2148,147 @@ describe('claim screens first (v0.13)', () => {
     expect(batches.map((b) => b.outcome)).toEqual(['captured']);
     expect(timeline().list()).toEqual([expect.objectContaining({ route: '/invoices/5' })]);
     expect(logText()).toContain(`kept 1 frame(s), discarded 0: 1 file event(s) arrived during capture (tree unchanged: aaaaaaaa), but nothing they show depends on ${SC}`);
+  });
+});
+
+describe('claimed captures first, one at a time (v0.14)', () => {
+  const SHARED = 'src/shared/Picker.vue';
+  const ROUTES = Array.from({ length: 6 }, (_, i) => `/r${i}`);
+  const g: ImportGraph = {
+    fileToRoutes: new Map([[SHARED, ROUTES], ['src/pages/R1.vue', ['/r1']], ['src/pages/R5.vue', ['/r5']]]),
+    routes: ROUTES.map((r) => ({ path: r, routeFile: 'src/router/index.js', component: `src/pages/${r.slice(1).toUpperCase()}.vue`, layouts: [], dynamic: false })),
+    unresolved: [],
+  };
+  const paths = () => capturer.urls.map((u) => u.replace('http://app.test', ''));
+  const still = (name: string) => ({ name, at: new Date().toISOString(), png: Buffer.from(name), signals: cleanSignals, renderedFiles: null, steps: [], failed: false });
+  const claim = (text: string) => fs.writeFileSync(path.join(dirs.statusDir, 'claim.md'), text);
+  const sidecar = (name: string, text: string) => {
+    fs.mkdirSync(path.join(repo, '.visual-proof/sidecars'), { recursive: true });
+    fs.writeFileSync(path.join(repo, `.visual-proof/sidecars/${name}.vp`), text);
+  };
+  const go = (focus: Partial<Config['focus']> = {}) => {
+    config = { ...config, focus: { mode: 'claim', maxImpact: 40, maxScenarios: 3, impactConcurrency: 1, ...focus } };
+    return start({ buildGraph: async () => g });
+  };
+
+  it('records a claimed scenario before the next one runs', async () => {
+    sidecar('one', 'goto /r1\nstill a\n');
+    sidecar('two', 'goto /r2\nstill b\n');
+    claim('- sidecar one / a: x\n- sidecar two / b: y\n');
+    const recorded: number[] = [];
+    capturer.runScenario = async (plan) => {
+      recorded.push(timeline().list().length);
+      return { stills: [still(plan.name === 'one' ? 'a' : 'b')], ms: 1 };
+    };
+    await go();
+    pushBatch({ screen: [SHARED] });
+    await nextBatch();
+    expect(recorded.slice(0, 2)).toEqual([0, 1]);
+  });
+
+  it('replays at most focus.maxScenarios scenarios nobody asked for, and does not record them', async () => {
+    for (let i = 0; i < 6; i++) sidecar(`s${i}`, `goto /r${i}\nstill x${i}\n`);
+    claim('- sidecar s5 / x5: the picker\n');
+    const ran: string[] = [];
+    capturer.runScenario = async (plan) => {
+      ran.push(plan.name);
+      if (plan.name !== 's5') expect(plan.record).toBeUndefined();
+      return { stills: [still(`x${plan.name.slice(1)}`)], ms: 1 };
+    };
+    await go({ maxScenarios: 2 });
+    pushBatch({ screen: [SHARED] });
+    await nextBatch();
+    expect(ran).toEqual(['s5', 's0', 's1']);
+    expect(logText()).toContain('3 scenario(s) over focus.maxScenarios (2) not replayed');
+  });
+
+  it('stops a claimed scenario that a new save made outdated, and runs it again for that save', async () => {
+    sidecar('one', 'goto /r1\nstill a\n');
+    claim('- sidecar one / a: x\n');
+    const ends: string[] = [];
+    capturer.runScenario = async (plan) => {
+      if (ends.length === 0) pushBatch({ screen: ['src/pages/R1.vue'] });
+      if (plan.overtaken!()) {
+        ends.push('stopped');
+        return { stills: [still('a')], ms: 1, overtaken: true };
+      }
+      ends.push('done');
+      return { stills: [still('a')], ms: 1 };
+    };
+    await go();
+    pushBatch({ screen: ['src/pages/R1.vue'] });
+    await nextBatch(2);
+    expect(ends).toEqual(['stopped', 'done']);
+    expect(timeline().list().filter((f) => f.route.startsWith('sidecar:'))).toHaveLength(1);
+  });
+
+  it('a save during the claim round goes before the rest of the batch, which is still captured', async () => {
+    claim('- /r5: x\n');
+    await go();
+    capturer.onCapture = () => {
+      if (capturer.urls.length === 1) pushBatch({ screen: ['src/pages/R1.vue'] });
+    };
+    pushBatch({ screen: [SHARED] });
+    await nextBatch(2);
+    expect(paths()[0]).toBe('/r5');
+    expect([...paths()].sort()).toEqual(ROUTES);
+  });
+
+  it('captures what a claim request lists even when idle, and reports nothing left to wait for', async () => {
+    await go();
+    const file = path.join(dirs.statusDir, 'claim-request.json');
+    sidecar('one', 'goto /r1\nstill a\n');
+    capturer.runScenario = async () => ({ stills: [still('a')], ms: 1 });
+    const rev = requestClaimCapture(file, 'finish', Date.now(), { routes: ['/r3'], sidecars: ['.visual-proof/sidecars/one.vp'] });
+    fireRequest();
+    expect(statusJson().askedLeft).toBeGreaterThan(0);
+    await nextBatch();
+    await vi.waitFor(() => expect(statusJson()).toMatchObject({ askedLeft: 0, claim: { request: rev }, state: 'ready' }));
+    expect(timeline().list().map((f) => f.route)).toEqual(['/r3', 'sidecar:.visual-proof/sidecars/one.vp#a']);
+  });
+
+  it('a recaptured headline stays a headline', async () => {
+    await go();
+    pushBatch({ screen: ['src/pages/R1.vue'] });
+    await nextBatch();
+    const remaining: unknown[] = [];
+    capturer.onCapture = () => void remaining.push(statusJson().remaining);
+    pushBatch({ backend: ['server/x.php'] });
+    await nextBatch(2);
+    expect(remaining).toEqual([{ claim: 0, headline: 1, impact: 0 }]);
+  });
+});
+
+describe('gitignored scenarios (v0.14)', () => {
+  it('a claimed scenario edited without the tree moving is replayed again, and its frames record the text they ran', async () => {
+    const file = '.visual-proof/sidecars/pick.vp';
+    const save = (text: string) => {
+      fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      fs.writeFileSync(path.join(repo, file), text);
+    };
+    const runs: string[] = [];
+    capturer.runScenario = async (plan) => {
+      runs.push(plan.file);
+      return { stills: [{ name: 'open', at: new Date().toISOString(), png: Buffer.from('s'), signals: cleanSignals, renderedFiles: null, steps: [], failed: false }], ms: 1 };
+    };
+    save('goto /\nstill open\n');
+    fs.writeFileSync(path.join(dirs.statusDir, 'claim.md'), '- sidecar pick / open: the modal\n');
+    await start();
+    const ask = async () => {
+      const next = batches.length + 1;
+      requestClaimCapture(path.join(dirs.statusDir, 'claim-request.json'), 'test');
+      fireRequest();
+      await nextBatch(next);
+    };
+    await ask();
+    await ask();
+    expect(runs).toHaveLength(1); // the frame still stands
+    save('goto /\nwait 10\nstill open\n');
+    await ask();
+    expect(runs).toHaveLength(2);
+    const hashes = timeline().list().map((f) => f.scenarioHash);
+    expect(new Set(hashes).size).toBe(2);
+    expect(statusJson().claim).toMatchObject({ ready: true, screens: [{ state: 'clean' }] });
   });
 });
 

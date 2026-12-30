@@ -4,11 +4,11 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { BEFORE_SCRATCH, mergeBase } from '../../src/before-base.js';
 import { parseConfig, type Config } from '../../src/config.js';
 import { runFinish, type FinishResult } from '../../src/finish.js';
-import { headlineReason, normalizeScreen, scenarioHash, selectHeadlines } from '../../src/focus.js';
+import { headlineReason, normalizeScreen, selectHeadlines } from '../../src/focus.js';
 import { headTree } from '../../src/git.js';
 import type { Dirs } from '../../src/paths.js';
 import type { ImportGraph } from '../../src/resolve/import-graph.js';
-import { sidecarRoute } from '../../src/sidecar.js';
+import { scenarioHash, sidecarRoute } from '../../src/sidecar.js';
 import { Timeline, type NewFrame } from '../../src/timeline.js';
 import type { FrameStatus } from '../../src/triage.js';
 import { commitAll, git, initRepo, tmpDir, write } from './helpers.js';
@@ -120,7 +120,7 @@ describe('focus helpers', () => {
     const routes = ['/users', '/edit'].map((route) => ({ route, routeKey: route, sourceFiles: [SHARED], via: 'screen' as const }));
     const input = { focus: config.focus, claimScreens: [], graph: GRAPH, changed: [SHARED] };
     expect(selectHeadlines(routes, input)).toMatchObject({ headlines: routes, impact: [], fallback: true });
-    expect(selectHeadlines(routes, { ...input, focus: { mode: 'all' as const, maxImpact: 40, impactConcurrency: 1 } })).toMatchObject({ headlines: routes, fallback: false });
+    expect(selectHeadlines(routes, { ...input, focus: { mode: 'all' as const, maxImpact: 40, maxScenarios: 3, impactConcurrency: 1 } })).toMatchObject({ headlines: routes, fallback: false });
   });
 });
 

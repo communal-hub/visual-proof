@@ -11,9 +11,10 @@ import { staleCheck, type FrameDependencies } from './carry.js';
 import { readClaimRequest, screenReady, type ClaimScreenState, type ClaimScreenStatus, type ClaimStatus } from './claim-status.js';
 import { classifier } from './globs.js';
 import { ensureDirs, resolveDirs, statusFiles, type Dirs } from './paths.js';
-import { buildImportGraph, type ImportGraph } from './resolve/import-graph.js';
+import { buildImportGraph, importersOf, type ImportGraph } from './resolve/import-graph.js';
 import { ParamSourceResolver, type SourceOutcome } from './resolve/param-sources.js';
-import { concretePath, joinUrl, resolveRoutes } from './resolve/routes.js';
+import { concretePath, finalPath, joinUrl, resolveRoutes, type RouteResolution } from './resolve/routes.js';
+import { runPool } from './pool.js';
 import {
   FAILED_STILL,
   findSidecarFiles,
@@ -131,8 +132,21 @@ interface Pending {
   retryWait: Set<string>;
   /** v0.13: the `claim-request.json` rev this batch answers; acknowledged in `claim.request` once the claim screens are checked. */
   requestRev?: number;
+  /** v0.14: routes (paths or keys) and sidecar files a claim request asked for besides the claim screens. */
+  wanted: Set<string>;
+  /** v0.14: changes whose claim screens were captured already, but not what else they reach: new work came in between. */
+  owed: Changes;
   startedAt: number;
   attempts: number;
+}
+
+/** What changed, by kind (`params`: route keys). */
+type Changes = Record<'screen' | 'backend' | 'sidecar' | 'params', Set<string>>;
+
+const CHANGE_KINDS = ['screen', 'backend', 'sidecar', 'params'] as const;
+
+function noChanges(): Changes {
+  return { screen: new Set(), backend: new Set(), sidecar: new Set(), params: new Set() };
 }
 
 interface Target {
@@ -159,24 +173,35 @@ function jobKey(job: Job): string {
   return 'route' in job ? job.route.path : `sidecar:${job.scenario.sidecar.file}`;
 }
 
-function isImpactRoute(job: Job): boolean {
-  return job.tier === 'impact' && 'route' in job;
+/** Impact routes recorded together; a longer batch shows its frames as it goes. */
+const IMPACT_ROUND = 16;
+
+/**
+ * The rounds a batch's jobs are captured in: the routes of a tier side by side, every scenario by itself. A round's
+ * frames are recorded when it ends, so a finished screen never waits for the next scenario (v0.14).
+ */
+function toRounds(jobs: Job[]): Job[][] {
+  const rounds: Job[][] = [];
+  for (const job of jobs) {
+    const round = rounds.at(-1);
+    const joins = round && 'route' in job && 'route' in round[0]! && round[0]!.tier === job.tier && (job.tier !== 'impact' || round.length < IMPACT_ROUND);
+    if (joins) round.push(job);
+    else rounds.push([job]);
+  }
+  return rounds;
 }
 
-/** Run `fn` over `items`, `size` at a time, starting no new item once `halt` says so; returns the items not started. */
-async function runPool<T>(items: T[], size: number, fn: (item: T) => Promise<void>, halt: () => boolean): Promise<T[]> {
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < items.length && !halt()) await fn(items[next++]!);
-  };
-  await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
-  return items.slice(next);
+/** Why the routes captured earlier this session are captured again. */
+interface Recapture {
+  trigger: Trigger;
+  why: string;
+  sourceFile: string;
 }
 
 /** What one round of a batch came to; `unknown` when the frames could not be checked against a change during it. */
 type RoundOutcome =
   | { unknown: string; routes: string[] }
-  | { after: string; eventsAfter: number; kept: string[]; dropped: string[]; captureFailed: boolean; requeued: boolean; preempted: boolean };
+  | { after: string; eventsAfter: number; kept: string[]; dropped: string[]; captureFailed: boolean; requeued: boolean; putOff: Job[] };
 
 /** A sidecar scenario chosen to run in a batch. */
 interface ScenarioJob {
@@ -192,6 +217,9 @@ interface Captured {
   png: Buffer;
   signals: CaptureSignals;
   renderedFiles: string[] | null;
+  hiddenFiles?: string[];
+  /** The path the page was redirected to, if it was. */
+  finalPath?: string;
   timing?: CaptureTiming;
   pageText?: string;
   /** Sidecar stills only. */
@@ -201,6 +229,18 @@ interface Captured {
   /** Sidecar stills only: the run they came from. */
   job?: ScenarioJob;
 }
+
+/** Whether one of the screens (normalized) is a still of the scenario, or its file. */
+function namesScenario(sidecar: Sidecar, screens: ReadonlySet<string>): boolean {
+  const { file, name, stills } = sidecar;
+  return (
+    screens.has(file) ||
+    stills.some((still) => screenLabels({ route: '', routeKey: '', sourceFiles: [], via: 'sidecar', scenario: { file, name, still } }).some((label) => screens.has(normalizeScreen(label))))
+  );
+}
+
+/** What a claim screen's frame depends on; for a sidecar still, also the text its scenario has now. */
+type ClaimDependencies = FrameDependencies & { scenarioHash?: string };
 
 const STALE_MESSAGE = 'stale: freshness marker missing, capture refused';
 
@@ -264,6 +304,14 @@ class Watcher {
   private newWork = false;
   /** Routes (by path) and sidecars (`sidecar:<file>`) of the running batch not captured yet. */
   private jobsLeft = new Set<string>();
+  /** v0.14: files saved since the running batch began; a capture one of them makes stale is put off, or stopped. */
+  private newFiles: string[] = [];
+  /** v0.14: a backend file is among them, which can change any page. */
+  private newBackend = false;
+  /** v0.14: the last import graph that was built, for questions that cannot wait for a new one. */
+  private knownGraph: ImportGraph | null = null;
+  /** v0.14: the running batch has not listed all of its captures yet. */
+  private listing = false;
   /** The last tree hashed and the event count read before it, for refreshing the claim status between batches. */
   private lastTree: { tree: string; events: number } | null = null;
   /** Files whose events were dropped for an unchanged content, logged together. */
@@ -287,10 +335,12 @@ class Watcher {
 
   private graph: Promise<ImportGraph> | null = null;
   private graphStale = false;
+  /** v0.14: settles when no route pruning is under way. */
+  private pruning: Promise<unknown> = Promise.resolve();
   /** The route-params problems last logged, so an unchanged bad file does not log on every batch. */
   private lastParamsProblems = '';
   /** Concrete path -> route, for every route that produced a frame this session. */
-  private readonly sessionRoutes = new Map<string, { routeKey: string; url: string; paramsFrom?: ParamsFrom; foundOn?: string }>();
+  private readonly sessionRoutes = new Map<string, { routeKey: string; url: string; headline: boolean; paramsFrom?: ParamsFrom; foundOn?: string }>();
   /** Sidecar files that produced frames this session; a backend (or unmapped) change replays them. */
   private readonly sidecarsRun = new Set<string>();
   /** The sidecar problems last logged, so an unchanged bad file does not log on every batch. */
@@ -536,6 +586,13 @@ class Watcher {
       }
       if (paths.length === 0) paths.push('/');
     }
+    // The screens the claim already names are the first to be captured: have Vite compile them now (v0.14).
+    if (configured === undefined || configured.length > 0) {
+      for (const screen of this.claimScreens()) {
+        const concrete = screen.startsWith('/') ? concretePath(screen, params) : null;
+        if (concrete?.ok && !paths.includes(concrete.path)) paths.push(concrete.path);
+      }
+    }
     return paths.map((p) => ({ path: p, url: joinUrl(this.config.appUrl, p) }));
   }
 
@@ -631,6 +688,8 @@ class Watcher {
       return;
     }
     this.newWork = true;
+    this.newFiles.push(...batch.screen, ...(batch.sidecar ?? []));
+    if (batch.backend.length > 0) this.newBackend = true;
     this.merge({ screen: batch.screen, backend: batch.backend, sidecar: batch.sidecar ?? [], startedAt: batch.startedAt, attempts: 0 });
     if (!this.warmingUp) this.running ??= this.drain();
     this.refreshPending();
@@ -645,6 +704,8 @@ class Watcher {
     paramsRev?: number;
     claim?: boolean;
     requestRev?: number;
+    wanted?: Iterable<string>;
+    owed?: Changes;
     retry?: Map<string, Target>;
     retrySidecars?: Map<string, Trigger>;
     retryWait?: Iterable<string>;
@@ -660,6 +721,8 @@ class Watcher {
       retry: new Map(),
       retrySidecars: new Map(),
       retryWait: new Set(),
+      wanted: new Set(),
+      owed: noChanges(),
       startedAt: part.startedAt,
       attempts: part.attempts,
     });
@@ -671,6 +734,8 @@ class Watcher {
     for (const [p, t] of part.retry ?? []) if (!pending.retry.has(p)) pending.retry.set(p, t);
     for (const [f, t] of part.retrySidecars ?? []) if (!pending.retrySidecars.has(f)) pending.retrySidecars.set(f, t);
     for (const f of part.retryWait ?? []) pending.retryWait.add(f);
+    for (const w of part.wanted ?? []) pending.wanted.add(w);
+    if (part.owed) for (const kind of CHANGE_KINDS) for (const x of part.owed[kind]) pending.owed[kind].add(x);
     if (part.paramsRev !== undefined) pending.paramsRev = Math.max(pending.paramsRev ?? 0, part.paramsRev);
     if (part.requestRev !== undefined) pending.requestRev = Math.max(pending.requestRev ?? 0, part.requestRev);
     pending.startedAt = Math.min(pending.startedAt, part.startedAt);
@@ -684,6 +749,8 @@ class Watcher {
         const batch = this.pending;
         this.pending = null;
         this.newWork = false;
+        this.newFiles = [];
+        this.newBackend = false;
         await this.process(batch);
       }
     } finally {
@@ -693,11 +760,15 @@ class Watcher {
     }
   }
 
+  /**
+   * One batch, in two parts (v0.14). First the screens asked for by name (the claim, a claim request) that the changes
+   * reach: working out which they are is quick, so their captures start at once. Then everything else, which may take a
+   * model call (route pruning) and page visits (route params) to list, and which new work puts off.
+   */
   private async process(batch: Pending): Promise<void> {
     const screen = [...batch.screen].sort();
     const backend = [...batch.backend].sort();
     const sidecar = [...batch.sidecar].sort();
-    const paramKeys = [...batch.params].sort(); // v0.8: routes whose session params were just set
     const retryWait = [...batch.retryWait].filter((f) => !batch.screen.has(f)).sort();
     let requeued = false;
     const done = (outcome: BatchEvent['outcome'], routes: string[] = []): void => {
@@ -716,6 +787,7 @@ class Watcher {
       return;
     }
 
+    this.listing = true;
     this.setState('capturing');
     const t0 = Date.now();
     const lap: Record<string, number> = {};
@@ -733,158 +805,219 @@ class Watcher {
       const params = this.readRouteParams();
       // v0.13: the claim decides what is captured first; read once so the whole batch agrees.
       const claims = this.claimScreens();
-      const targets = new Map<string, Target>();
-      // Routes captured earlier this session are re-captured when the change cannot be traced to a route.
-      let recapture: { trigger: Trigger; why: string; sourceFile: string } | null = null;
-      // v0.13 backendScope "claim": a backend change re-captures the claim screens, not every route of the session.
-      let backendClaim = false;
+      const names = new Set([...claims, ...[...batch.wanted].map(normalizeScreen)]);
+      const isNamed = (r: { path?: string; routeKey: string }): boolean => [r.path, r.routeKey].some((label) => label !== undefined && names.has(normalizeScreen(label)));
+      // Everything the second part answers for: this batch's changes, and earlier ones it was never reached for.
+      const all = noChanges();
+      for (const kind of CHANGE_KINDS) for (const x of [...batch[kind], ...batch.owed[kind]]) all[kind].add(x);
+
       // The data behind the list endpoints may have changed (a re-seed): look the ids up again.
       if (backend.length > 0) {
         this.paramSources.invalidate();
         this.discoverer?.invalidate(); // v0.8: discovered ids are as stale as list-endpoint ids
       }
+      const allScreen = [...all.screen].sort();
+      const [barrier, routes] = await Promise.all([
+        screen.length > 0 || retryWait.length > 0 ? this.waitBarrier(batch.startedAt, [...screen, ...retryWait]) : null,
+        allScreen.length > 0 ? this.startResolving(allScreen, params) : null,
+      ]);
       if (screen.length > 0) {
-        const [barrier, resolution] = await Promise.all([
-          this.waitBarrier(batch.startedAt, [...screen, ...retryWait]),
-          this.resolveScreen(screen, params),
-        ]);
         mark('barrier+routes');
         this.log(`batch screen=${screen.join(',')} barrier=${barrier}`);
-        for (const route of resolution.targets) targets.set(route.path, route);
-        if (resolution.unmapped.length > 0) {
-          // The file feeds routes the graph cannot see (a layout imported dynamically, a shared helper):
-          // keep every frame of the session at HEAD, as for a backend change.
-          recapture = { trigger: 'screen', why: `no route for ${resolution.unmapped.join(',')}`, sourceFile: resolution.unmapped[0]! };
-        }
       } else if (retryWait.length > 0) {
-        const barrier = await this.waitBarrier(batch.startedAt, retryWait);
         mark('barrier');
         this.log(`batch retry (${retryWait.join(',')} changed during the last capture) barrier=${barrier}`);
       }
-      if (backend.length > 0) {
-        if (screen.length === 0) this.log(`batch backend=${backend.join(',')}`);
-        if (this.config.backendScope === 'claim' && claims.size > 0) {
-          backendClaim = true;
-          this.log(`backend change: backendScope "claim", re-capturing the claim screens, not the ${this.sessionRoutes.size} route(s) captured this session`);
-        } else {
-          if (this.config.backendScope === 'claim') this.log('backend change: backendScope "claim", but the claim names no screens yet, so every route captured this session is re-captured');
-          recapture = { trigger: 'backend', why: 'backend change', sourceFile: backend[0]! };
-        }
+      if (backend.length > 0 && screen.length === 0) this.log(`batch backend=${backend.join(',')}`);
+      // v0.13 backendScope "claim": a backend change re-captures the claim screens, not every route of the session.
+      const backendClaim = backend.length > 0 && this.config.backendScope === 'claim' && claims.size > 0;
+      if (backendClaim) {
+        this.log(`backend change: backendScope "claim", re-capturing the claim screens, not the ${this.sessionRoutes.size} route(s) captured this session`);
+      } else if (backend.length > 0 && this.config.backendScope === 'claim') {
+        this.log('backend change: backendScope "claim", but the claim names no screens yet, so every route captured this session is re-captured');
       }
-      // v0.8: `visual-proof params set` routes are captured at the current tree whatever else changed.
-      if (paramKeys.length > 0) this.addSessionTargets(paramKeys, targets);
-      if (recapture) {
-        for (const [capturedPath, route] of this.sessionRoutes) {
-          // Re-resolve: a re-run seeder may have moved a param route to a new id since it was captured.
-          const concrete = concretePath(route.routeKey, params);
-          let routePath = concrete.ok ? concrete.path : capturedPath;
-          let url = concrete.ok ? joinUrl(this.config.appUrl, routePath) : route.url;
-          let provenance: Provenance = concrete.ok ? this.provenanceOf(route.routeKey) : { paramsFrom: route.paramsFrom, foundOn: route.foundOn };
-          if (!concrete.ok && this.filler?.canFill(route.routeKey)) {
-            const outcome = await this.fillRoute(route.routeKey);
-            if (!outcome.ok) {
-              this.log(`skipped route ${route.routeKey}: ${outcome.reason}`);
-              continue;
-            }
-            routePath = outcome.path;
-            url = joinUrl(this.config.appUrl, routePath);
-            provenance = { paramsFrom: outcome.from, foundOn: outcome.foundOn, discoveryMs: outcome.discoveryMs };
-          }
-          if (!targets.has(routePath)) {
-            targets.set(routePath, { path: routePath, routeKey: route.routeKey, url, trigger: recapture.trigger, sourceFile: recapture.sourceFile, tier: 'impact', ...provenance });
-          }
+      // Routes captured earlier this session are re-captured when the change cannot be traced to a route.
+      const recaptureFor = (changes: Pick<Changes, 'screen' | 'backend'>): Recapture | null => {
+        if (changes.backend.size > 0 && !(this.config.backendScope === 'claim' && claims.size > 0)) {
+          return { trigger: 'backend', why: 'backend change', sourceFile: [...changes.backend].sort()[0]! };
         }
-        if (this.sessionRoutes.size === 0) this.log(`${recapture.why}: no routes captured this session yet`);
-        else if (recapture.trigger === 'screen') this.log(`${recapture.why}: re-capturing ${this.sessionRoutes.size} route(s) captured this session`);
-      }
-      for (const [routePath, target] of batch.retry) if (!targets.has(routePath)) targets.set(routePath, target);
-      const extraScenarios = new Map(batch.retrySidecars);
+        // The file feeds routes the graph cannot see (a layout imported dynamically, a shared helper):
+        // keep every frame of the session at HEAD, as for a backend change.
+        const unmapped = routes?.raw.unmapped.filter((f) => changes.screen.has(f)) ?? [];
+        return unmapped.length > 0 ? { trigger: 'screen', why: `no route for ${unmapped.join(',')}`, sourceFile: unmapped[0]! } : null;
+      };
       const before = await beforeP;
-      if (batch.claim || backendClaim) {
-        const force = backendClaim ? { trigger: 'backend' as const, sourceFile: backend[0]! } : undefined;
-        for (const [file, trigger] of await this.addClaimTargets(targets, params, before, force)) {
-          if (!extraScenarios.has(file)) extraScenarios.set(file, trigger);
-        }
-      }
 
-      const scenarios = await this.pickScenarios({ changed: sidecar, screen, recapture: recapture?.trigger ?? null, params, extra: extraScenarios });
-
-      if (targets.size === 0 && scenarios.length === 0) {
-        this.log('no routes to capture');
-        done('no-routes');
-        await this.refreshClaim(before, eventsBefore, batch);
-        return;
-      }
-
-      mark('resolve');
-      // v0.13: the claim screens (routes, then the sidecars with a claimed still) are a round of their own, recorded
-      // before anything else is captured, so `ready --claim` and `finish` need not wait for the impact routes.
-      const jobs = this.orderJobs(targets, scenarios, claims);
-      const rounds = [jobs.filter((j) => j.tier === 'claim'), jobs.filter((j) => j.tier !== 'claim')].filter((r) => r.length > 0);
-      this.status.queue = jobs.length;
-      this.status.remaining = { claim: 0, headline: 0, impact: 0 };
-      for (const job of jobs) this.status.remaining[job.tier]++;
-      this.jobsLeft = new Set(jobs.map(jobKey));
-      this.writeStatus();
-      if (rounds[0]![0]!.tier !== 'claim') await this.refreshClaim(before, eventsBefore, batch);
-
+      // What the batch came to so far, and how it ends.
       let tree = before;
       let events = eventsBefore;
       const kept: string[] = [];
       const dropped: string[] = [];
       let captureFailed = false;
-      // Called by the batch's last round right after it records its frames, so the batch event follows them at once.
-      const close = (outcome: Extract<RoundOutcome, { after: string }>): void => {
-        kept.push(...outcome.kept);
-        dropped.push(...outcome.dropped);
-        captureFailed ||= outcome.captureFailed;
+      let captures = 0;
+      const ranNamed = new Set<string>(); // sidecar files the first part took care of
+      const close = (): void => {
         mark('write');
         if (!captureFailed && kept.length > 0) this.status.lastError = null; // the last problem is resolved
         this.log(`timing ${JSON.stringify(lap)} (ms since batch start; the debounce before it is not included)`);
         if (kept.length === 0 && dropped.length > 0) done('discarded', dropped);
         else done('captured', kept);
       };
-      for (const [index, round] of rounds.entries()) {
-        const claimRound = round[0]!.tier === 'claim';
-        const last = index === rounds.length - 1;
-        const outcome = await this.captureRound(round, { batch, before: tree, eventsBefore: events, preemptible: !claimRound, mark, close: last ? close : undefined });
-        if (outcome === null) return; // stopping
-        if ('unknown' in outcome) {
-          // Cannot tell which frames the change reaches: none of this round can be trusted.
-          const requeue = batch.attempts < (this.opts.maxRequeues ?? 2);
-          if (requeue && index === 0) {
-            // Nothing recorded yet: the whole batch goes again. Not the old batch's startedAt: that would let a message
-            // from before this capture satisfy the next barrier.
-            this.merge({ screen, backend, sidecar, params: paramKeys, paramsRev: batch.paramsRev, claim: batch.claim, requestRev: batch.requestRev, retry: batch.retry, retrySidecars: batch.retrySidecars, retryWait, startedAt: Date.now(), attempts: batch.attempts + 1 });
-            requeued = true;
-          } else if (requeue) {
-            // The claim round is recorded and stands: only this round's captures go again.
-            const retry = new Map<string, Target>();
-            const retrySidecars = new Map<string, Trigger>();
-            for (const job of round) {
-              if ('route' in job) retry.set(job.route.path, job.route);
-              else retrySidecars.set(job.scenario.sidecar.file, job.scenario.trigger);
+      /** Hand captures to the next batch. Not a failed attempt unless `again` says so, so the attempt count stays. */
+      const putOff = (jobs: Job[], startedAt: number, again: { retryWait?: string[] } | null = null): void => {
+        const retry = new Map<string, Target>();
+        const retrySidecars = new Map<string, Trigger>();
+        for (const job of jobs) {
+          if ('route' in job) retry.set(job.route.path, job.route);
+          else retrySidecars.set(job.scenario.sidecar.file, job.scenario.trigger);
+        }
+        this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, requestRev: batch.requestRev, wanted: batch.wanted, retry, retrySidecars, retryWait: again?.retryWait, startedAt, attempts: batch.attempts + (again ? 1 : 0) });
+        requeued = true;
+      };
+
+      /** Capture a part's jobs round by round; false when the batch is over (stopping, or the rest was put off). */
+      const run = async (jobs: Job[], lastPart: boolean): Promise<boolean> => {
+        const rounds = toRounds(jobs);
+        for (const [index, round] of rounds.entries()) {
+          const later = rounds.slice(index + 1).flat();
+          const preemptible = round[0]!.tier !== 'claim';
+          const roundStart = Date.now();
+          captures += round.length;
+          let stop = false;
+          const recorded = (outcome: Extract<RoundOutcome, { after: string }>): void => {
+            tree = outcome.after;
+            events = outcome.eventsAfter;
+            requeued ||= outcome.requeued;
+            kept.push(...outcome.kept);
+            dropped.push(...outcome.dropped);
+            captureFailed ||= outcome.captureFailed;
+            // New work goes before what nobody asked for by name. A claim screen that a save made outdated waits for the
+            // batch of that save; the other claim screens go on.
+            stop = preemptible && (outcome.putOff.length > 0 || (this.newWork && later.length > 0));
+            const waiting = stop ? [...outcome.putOff, ...later] : outcome.putOff;
+            if (waiting.length > 0) {
+              putOff(waiting, roundStart);
+              this.log(`preempted: ${waiting.length} capture(s) of this batch moved behind new work (claim screens first)`);
             }
-            this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, retry, retrySidecars, retryWait: screen, startedAt: Date.now(), attempts: batch.attempts + 1 });
-            requeued = true;
+            if (lastPart && (stop || later.length === 0)) close();
+          };
+          const outcome = await this.captureRound(round, { batch, before: tree, eventsBefore: events, preemptible, mark, recorded });
+          if (outcome === null) return false; // stopping
+          if ('unknown' in outcome) {
+            // Cannot tell which frames the change reaches: none of this round can be trusted.
+            const again = batch.attempts < (this.opts.maxRequeues ?? 2);
+            if (again && index === 0 && captures === round.length) {
+              // Nothing recorded yet: the whole batch goes again. Not the old batch's startedAt: that would let a message
+              // from before this capture satisfy the next barrier.
+              this.merge({ ...batch, retryWait, startedAt: Date.now(), attempts: batch.attempts + 1 });
+              requeued = true;
+            } else {
+              // What is recorded stands: only this round's captures go again, and those after it.
+              if (again) putOff(round, Date.now(), { retryWait: screen });
+              if (later.length > 0) putOff(later, Date.now());
+              if (!lastPart) owe();
+            }
+            if (kept.length > 0) done('captured', kept);
+            else done('discarded', [...dropped, ...outcome.routes]);
+            await this.refreshClaim(tree, events, batch); // answer a claim request either way
+            return false;
           }
-          if (kept.length > 0) done('captured', kept);
-          else done('discarded', [...dropped, ...outcome.routes]);
-          await this.refreshClaim(tree, events, batch); // answer a claim request either way
+          // Recorded: say so now, before the rest of the batch is captured.
+          await this.refreshClaim(tree, events, batch);
+          if (stop) return false;
+        }
+        return true;
+      };
+      /** Leave the second part of this batch to a later one. */
+      const owe = (): void => {
+        const retry = new Map([...batch.retry].filter(([, target]) => !isNamed(target)));
+        if (retry.size + CHANGE_KINDS.reduce((n, kind) => n + all[kind].size, 0) === 0) return;
+        this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, wanted: batch.wanted, owed: all, retry, retrySidecars: new Map([...batch.retrySidecars].filter(([file]) => !ranNamed.has(file))), startedAt: Date.now(), attempts: batch.attempts });
+        requeued = true;
+      };
+      const count = (jobs: Job[]): void => {
+        this.status.queue = jobs.length;
+        this.status.remaining = { claim: 0, headline: 0, impact: 0 };
+        for (const job of jobs) this.status.remaining[job.tier]++;
+        this.jobsLeft = new Set(jobs.map(jobKey));
+        this.listing = false;
+        this.writeStatus();
+      };
+
+      if (names.size > 0) {
+        const targets = new Map<string, Target>();
+        if (routes) for (const t of await this.screenTargets(routes.raw, routes.graph, (r) => isNamed(r) && r.sourceFiles.some((f) => batch.screen.has(f)))) targets.set(t.path, t);
+        if (batch.params.size > 0) this.addSessionTargets([...batch.params].sort(), targets, isNamed);
+        const recapture = recaptureFor(batch);
+        if (recapture) await this.addRecaptures(recapture, targets, params, isNamed);
+        for (const [routePath, target] of batch.retry) if (isNamed(target) && !targets.has(routePath)) targets.set(routePath, target);
+        const extra = new Map(batch.retrySidecars);
+        if (batch.claim || backendClaim) {
+          const force = backendClaim ? { trigger: 'backend' as const, sourceFile: backend[0]! } : undefined;
+          for (const [file, trigger] of await this.addClaimTargets(targets, params, before, names, force)) if (!extra.has(file)) extra.set(file, trigger);
+        }
+        const scenarios = await this.pickScenarios({ changed: sidecar, screen, recapture: recapture?.trigger ?? null, params, extra, named: (x) => namesScenario(x, names), part: 'named' });
+        const jobs = this.orderJobs(targets, scenarios, names);
+        for (const { sidecar: taken } of scenarios) ranNamed.add(taken.file);
+        mark('claim resolve');
+        if (jobs.length > 0) {
+          count(jobs);
+          if (!(await run(jobs, false))) return;
+          mark('claim');
+        } else if (batch.requestRev !== undefined) {
+          // Everything asked for has its frame already (or cannot have one): answer before looking at the rest.
+          this.listing = false;
+          await this.refreshClaim(tree, events, batch);
+        }
+        if (this.newWork) {
+          // A save, or another request: its claim screens go before what else this batch reaches.
+          owe();
+          if (captures > 0) close();
+          else done('no-routes');
+          await this.refreshClaim(tree, events, batch);
           return;
         }
-        tree = outcome.after;
-        events = outcome.eventsAfter;
-        requeued ||= outcome.requeued;
-        if (last) break;
-        kept.push(...outcome.kept);
-        dropped.push(...outcome.dropped);
-        captureFailed ||= outcome.captureFailed;
-        // The claim round is recorded: say so now, before the rest of the batch is captured.
-        await this.refreshClaim(tree, events, batch);
       }
-      // The batch event went out with the last frames; the claim status follows.
-      await this.refreshClaim(tree, events, batch);
+
+      const rest = (r: { path?: string; routeKey: string }): boolean => !isNamed(r);
+      const targets = new Map<string, Target>();
+      if (routes) {
+        for (const file of routes.raw.unmapped) this.log(`no route for ${file}`);
+        for (const t of await this.screenTargets(await routes.pruned, routes.graph, rest)) targets.set(t.path, t);
+      }
+      // v0.8: `visual-proof params set` routes are captured at the current tree whatever else changed.
+      if (all.params.size > 0) this.addSessionTargets([...all.params].sort(), targets, rest);
+      const recapture = recaptureFor(all);
+      if (recapture) {
+        await this.addRecaptures(recapture, targets, params, rest);
+        if (this.sessionRoutes.size === 0) this.log(`${recapture.why}: no routes captured this session yet`);
+        else if (recapture.trigger === 'screen') this.log(`${recapture.why}: re-capturing ${this.sessionRoutes.size} route(s) captured this session`);
+      }
+      for (const [routePath, target] of batch.retry) if (rest(target) && !targets.has(routePath)) targets.set(routePath, target);
+      const scenarios = await this.pickScenarios({
+        changed: [...all.sidecar].sort(),
+        screen: allScreen,
+        recapture: recapture?.trigger ?? null,
+        params,
+        extra: batch.retrySidecars,
+        named: (x) => namesScenario(x, names),
+        part: 'rest',
+      });
+      const jobs = this.orderJobs(targets, scenarios, names);
+      mark('resolve');
+      if (jobs.length === 0) {
+        if (captures > 0) {
+          close();
+        } else {
+          this.log('no routes to capture');
+          done('no-routes');
+        }
+        await this.refreshClaim(tree, events, batch);
+        return;
+      }
+      count(jobs);
+      if (captures === 0) await this.refreshClaim(tree, events, batch); // nothing to capture for it: answer a request now
+      await run(jobs, true);
     } catch (err) {
       this.fail(err as Error);
       done('error');
@@ -894,10 +1027,58 @@ class Watcher {
       delete this.status.queue;
       delete this.status.remaining;
       this.jobsLeft = new Set();
+      this.listing = false;
       if (!requeued) this.ackSessionParams(batch);
       if (!this.stopping) this.setState('ready');
       if (this.graphStale && !this.stopping) this.refreshGraph();
     }
+  }
+
+  /** Targets for the routes captured earlier this session that `wants` accepts; they keep the tier they had (v0.14). */
+  private async addRecaptures(
+    recapture: Recapture,
+    targets: Map<string, Target>,
+    params: Record<string, string>,
+    wants: (r: { path?: string; routeKey: string }) => boolean,
+  ): Promise<void> {
+    for (const [capturedPath, route] of this.sessionRoutes) {
+      if (!wants({ path: capturedPath, routeKey: route.routeKey })) continue;
+      // Re-resolve: a re-run seeder may have moved a param route to a new id since it was captured.
+      const concrete = concretePath(route.routeKey, params);
+      let routePath = concrete.ok ? concrete.path : capturedPath;
+      let url = concrete.ok ? joinUrl(this.config.appUrl, routePath) : route.url;
+      let provenance: Provenance = concrete.ok ? this.provenanceOf(route.routeKey) : { paramsFrom: route.paramsFrom, foundOn: route.foundOn };
+      if (!concrete.ok && this.filler?.canFill(route.routeKey)) {
+        const outcome = await this.fillRoute(route.routeKey);
+        if (!outcome.ok) {
+          this.log(`skipped route ${route.routeKey}: ${outcome.reason}`);
+          continue;
+        }
+        routePath = outcome.path;
+        url = joinUrl(this.config.appUrl, routePath);
+        provenance = { paramsFrom: outcome.from, foundOn: outcome.foundOn, discoveryMs: outcome.discoveryMs };
+      }
+      if (!targets.has(routePath)) {
+        const tier: Tier = route.headline ? 'headline' : 'impact';
+        targets.set(routePath, { path: routePath, routeKey: route.routeKey, url, trigger: recapture.trigger, sourceFile: recapture.sourceFile, tier, ...provenance });
+      }
+    }
+  }
+
+  /**
+   * Whether a file saved since the batch began changes what this capture shows, so that it is not worth making: the batch
+   * of that save captures it again. Only for files known to reach it; the frames are checked against the trees anyway.
+   */
+  private overtaken(job: Job): boolean {
+    if (this.newBackend) return true;
+    if (this.newFiles.length === 0) return false;
+    const graph = this.knownGraph;
+    const known = [...(graph?.routes.map((r) => r.path) ?? []), ...Object.values(this.config.staticRoutes).flat()];
+    const keys = 'route' in job ? [job.route.routeKey] : scenarioRouteKeys(job.scenario.sidecar, known);
+    return this.newFiles.some((file) => {
+      if ('scenario' in job && file === job.scenario.sidecar.file) return true;
+      return (graph?.fileToRoutes.get(file) ?? this.config.staticRoutes[file] ?? []).some((key) => keys.includes(key));
+    });
   }
 
   /**
@@ -912,9 +1093,7 @@ class Watcher {
       return { tier, route: { ...target, tier } };
     });
     const scenarioJobs: Job[] = scenarios.map((scenario) => {
-      const { file, name, stills } = scenario.sidecar;
-      const claimed = stills.some((still) => named(screenLabels({ route: '', routeKey: '', sourceFiles: [], via: 'sidecar', scenario: { file, name, still } })));
-      const tier: Tier = claimed ? 'claim' : scenario.trigger === 'sidecar' || scenario.trigger === 'claim' ? 'headline' : 'impact';
+      const tier: Tier = namesScenario(scenario.sidecar, claims) ? 'claim' : scenario.trigger === 'sidecar' || scenario.trigger === 'claim' ? 'headline' : 'impact';
       return { tier, scenario };
     });
     const order: Tier[] = ['claim', 'headline', 'impact'];
@@ -922,10 +1101,11 @@ class Watcher {
   }
 
   /**
-   * Capture one round of a batch, then hash the tree and keep the frames the changes made meanwhile cannot reach. A
-   * preemptible round (everything after the claim screens) stops between captures once new work is queued (a save,
-   * a claim request) and hands what it did not start to the next batch, so claim screens never wait behind impact
-   * routes. Impact routes run `focus.impactConcurrency` at a time. Null when the watcher is stopping.
+   * Capture one round of a batch, then hash the tree and keep the frames the changes made meanwhile cannot reach. Routes
+   * run `focus.impactConcurrency` at a time; a scenario is a round of its own (`login <role>` switches the shared
+   * session). A preemptible round (everything not asked for by name) starts nothing more once new work is queued (a save,
+   * a claim request); any round leaves out the captures a new save made outdated. Both come back as `putOff`. Null when
+   * the watcher is stopping.
    */
   private async captureRound(
     jobs: Job[],
@@ -935,8 +1115,8 @@ class Watcher {
       eventsBefore: number;
       preemptible: boolean;
       mark: (name: string) => void;
-      /** Set on the batch's last round: called right after the frames are recorded. */
-      close?: (outcome: Extract<RoundOutcome, { after: string }>) => void;
+      /** Called in the same tick as the frames are recorded, so a batch event follows its last frame at once. */
+      recorded: (outcome: Extract<RoundOutcome, { after: string }>) => void;
     },
   ): Promise<RoundOutcome | null> {
     const treeHash = this.opts.treeHash ?? workingTreeHash;
@@ -946,7 +1126,7 @@ class Watcher {
     const attempted: string[] = [];
     const ranScenarios: string[] = [];
     let captureFailed = false;
-    let leftover: Job[] = [];
+    const putOff: Job[] = [];
     // Only work from outside the batch preempts it: its own re-queued captures wait their turn.
     const halt = (): boolean => this.stopping || (ctx.preemptible && this.newWork);
 
@@ -954,22 +1134,32 @@ class Watcher {
       attempted.push(target.path);
       try {
         const result = await this.capturer!.capture(target.url);
-        captured.push({ target, at: new Date().toISOString(), png: result.png, signals: result.signals, renderedFiles: result.renderedFiles ?? null, timing: result.timing, pageText: result.pageText });
+        captured.push({ target, at: new Date().toISOString(), png: result.png, signals: result.signals, renderedFiles: result.renderedFiles ?? null, timing: result.timing, pageText: result.pageText, hiddenFiles: result.hiddenFiles, ...finalPath(target.url, result.finalUrl) });
       } catch (err) {
         captureFailed = true;
         this.fail(new Error(`capture ${target.path} failed: ${(err as Error).message}`));
       }
     };
-    const runScenario = async (job: ScenarioJob): Promise<void> => {
+    const runScenario = async (job: ScenarioJob, tier: Tier): Promise<void> => {
       const file = job.sidecar.file;
       if (!this.capturer!.runScenario) {
         this.log(`sidecar ${file} skipped: this capturer cannot run scenarios`);
         return;
       }
-      const recording = (await this.motionEnabled()) ? this.timeline.newClip() : undefined;
-      const plan: ScenarioPlan = recording ? { ...job.plan, record: { dir: recording.dir, holdMs: Math.round(this.config.replay.secondsPerFrame * 1000) } } : job.plan;
+      // A replay nobody asked for is a smoke check: recording it would only slow it down (v0.14).
+      const recording = tier !== 'impact' && (await this.motionEnabled()) ? this.timeline.newClip() : undefined;
+      // Between steps: stop when a save made the run outdated, or, for such a replay, when any new work waits.
+      const overtaken = (): boolean => this.overtaken({ tier, scenario: job }) || (tier === 'impact' && this.newWork);
+      const plan: ScenarioPlan = { ...job.plan, overtaken };
+      if (recording) plan.record = { dir: recording.dir, holdMs: Math.round(this.config.replay.secondsPerFrame * 1000) };
       try {
         const result = await this.capturer!.runScenario(plan);
+        if (result.overtaken) {
+          if (recording) this.timeline.dropClip(recording.clip);
+          putOff.push({ tier, scenario: job });
+          this.log(`sidecar ${file}: stopped after ${result.ms} ms, new work came in`);
+          return;
+        }
         const clip = recording && result.clip ? recording.clip : undefined;
         if (recording && !clip) this.timeline.dropClip(recording.clip);
         for (const still of result.stills) {
@@ -980,6 +1170,7 @@ class Watcher {
             png: still.png,
             signals: still.signals,
             renderedFiles: still.renderedFiles,
+            hiddenFiles: still.hiddenFiles,
             timing: still.timing,
             pageText: still.pageText,
             steps: still.steps,
@@ -1000,33 +1191,16 @@ class Watcher {
       }
     };
     const run = async (job: Job): Promise<void> => {
+      if (this.overtaken(job)) {
+        putOff.push(job);
+        return;
+      }
       if ('route' in job) await runRoute(job.route);
-      else await runScenario(job.scenario);
-      this.jobDone(job);
+      else await runScenario(job.scenario, job.tier);
+      if (!putOff.includes(job)) this.jobDone(job);
     };
-
-    const concurrency = this.config.focus.impactConcurrency;
-    for (let i = 0; i < jobs.length; ) {
-      if (this.stopping) return null;
-      if (halt()) {
-        leftover = jobs.slice(i);
-        break;
-      }
-      let end = i + 1;
-      if (concurrency > 1 && isImpactRoute(jobs[i]!)) while (end < jobs.length && isImpactRoute(jobs[end]!)) end++;
-      if (end - i > 1) {
-        // Impact routes side by side; a scenario never runs next to them (`login <role>` switches the shared session).
-        const notStarted = await runPool(jobs.slice(i, end), concurrency, run, halt);
-        if (this.stopping) return null;
-        if (notStarted.length > 0) {
-          leftover = [...notStarted, ...jobs.slice(end)];
-          break;
-        }
-      } else {
-        await run(jobs[i]!);
-      }
-      i = end;
-    }
+    putOff.push(...(await runPool(jobs, 'route' in jobs[0]! ? this.config.focus.impactConcurrency : 1, run, halt)));
+    if (this.stopping) return null;
 
     ctx.mark('captures');
     // Events from here on may be about the tree hashed next; the next round counts them as its own too.
@@ -1035,18 +1209,6 @@ class Watcher {
     ctx.mark('hash');
     if (this.stopping) return null;
     let requeued = false;
-    if (leftover.length > 0) {
-      const retry = new Map<string, Target>();
-      const retrySidecars = new Map<string, Trigger>();
-      for (const job of leftover) {
-        if ('route' in job) retry.set(job.route.path, job.route);
-        else retrySidecars.set(job.scenario.sidecar.file, job.scenario.trigger);
-      }
-      // Not a failed attempt: the captures were only put off, so the batch keeps its attempt count.
-      this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, retry, retrySidecars, startedAt: captureStart, attempts: batch.attempts });
-      requeued = true;
-      this.log(`preempted: ${leftover.length} capture(s) of this batch moved behind new work (claim screens first)`);
-    }
 
     const eventsDuring = (this.trigger?.eventCount() ?? 0) - eventsBefore;
     let keep = captured;
@@ -1094,7 +1256,7 @@ class Watcher {
             else retry.set(entry.target.path, entry.target);
           }
           // Since the capture started, not before: the barrier must not credit a message for the save that began this batch.
-          this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, retry, retrySidecars, retryWait: split.screenFiles, startedAt: captureStart, attempts: batch.attempts + 1 });
+          this.merge({ screen: [], backend: [], sidecar: [], paramsRev: batch.paramsRev, wanted: batch.wanted, retry, retrySidecars, retryWait: split.screenFiles, startedAt: captureStart, attempts: batch.attempts + 1 });
           requeued = true;
         }
       }
@@ -1102,8 +1264,8 @@ class Watcher {
 
     this.record(keep, after);
     for (const file of ranScenarios) if (!droppedRuns.has(file)) this.sidecarsRun.add(file);
-    const outcome = { after, eventsAfter, kept: keptRoutes, dropped: droppedRoutes, captureFailed, requeued, preempted: leftover.length > 0 };
-    ctx.close?.(outcome);
+    const outcome = { after, eventsAfter, kept: keptRoutes, dropped: droppedRoutes, captureFailed, requeued, putOff };
+    ctx.recorded(outcome);
     return outcome;
   }
 
@@ -1113,7 +1275,7 @@ class Watcher {
    * HEAD without carrying it.
    */
   private record(keep: Captured[], after: string): void {
-    for (const { target, at, png, signals, renderedFiles, timing, pageText, steps, clip } of keep) {
+    for (const { target, at, png, signals, renderedFiles, timing, pageText, steps, clip, job, hiddenFiles, finalPath: ended } of keep) {
       const verdict = triage(signals);
       const frame = this.timeline.append(
         {
@@ -1126,10 +1288,14 @@ class Watcher {
           sourceFile: target.sourceFile,
           status: verdict.status,
           reasons: verdict.reasons,
+          ...(verdict.onlyConsoleErrors ? { onlyConsoleErrors: true as const } : {}),
           renderedFiles,
+          ...(hiddenFiles?.length ? { hiddenFiles } : {}),
+          ...(ended ? { finalPath: ended } : {}),
           ...(timing ? { timing: { ...timing, ...(target.discoveryMs !== undefined ? { discoveryMs: target.discoveryMs } : {}) } } : {}),
           ...(steps ? { steps } : {}),
           ...(clip ? { clip } : {}),
+          ...(job ? { scenarioHash: job.sidecar.hash } : {}),
           ...(target.paramsFrom ? { paramsFrom: target.paramsFrom } : {}),
           ...(target.foundOn ? { paramsFoundOn: target.foundOn } : {}),
         },
@@ -1139,11 +1305,11 @@ class Watcher {
       if (pageText !== undefined && this.config.decisions.verdict && this.config.decisions.enabled !== false) {
         writeTextSidecar(this.timeline.pngPath(frame), pageText);
       }
-      if (!steps) this.sessionRoutes.set(target.path, { routeKey: target.routeKey, url: target.url, paramsFrom: target.paramsFrom, foundOn: target.foundOn });
+      if (!steps) this.sessionRoutes.set(target.path, { routeKey: target.routeKey, url: target.url, headline: target.tier !== 'impact' || this.sessionRoutes.get(target.path)?.headline === true, paramsFrom: target.paramsFrom, foundOn: target.foundOn });
       this.status.frames++;
       this.status.lastCaptureAt = at;
       this.log(
-        `frame ${frame.id} ${frame.route} ${frame.status}${frame.reasons.length ? ` (${frame.reasons[0]})` : ''} tree=${after.slice(0, 8)}`,
+        `frame ${frame.id} ${frame.route} ${frame.status}${frame.reasons.length ? ` (${frame.reasons[0]})` : ''}${ended ? ` redirected to ${ended}` : ''} tree=${after.slice(0, 8)}`,
       );
       this.events.emit('frame', { frame, signals, pngPath: this.timeline.pngPath(frame) } satisfies FrameEvent);
     }
@@ -1251,6 +1417,10 @@ class Watcher {
     recapture: Trigger | null;
     params: Record<string, string>;
     extra?: Map<string, Trigger>;
+    /** Whether the claim (or a claim request) names one of a scenario's stills. */
+    named: (sidecar: Sidecar) => boolean;
+    /** v0.14: `named` scenarios only, or all the others; those are capped at `focus.maxScenarios`. */
+    part: 'named' | 'rest';
   }): Promise<ScenarioJob[]> {
     if (this.config.sidecars.length === 0) return [];
     const existing = new Set(findSidecarFiles(this.config.repoDir, this.config.sidecars));
@@ -1288,6 +1458,16 @@ class Watcher {
       } catch (err) {
         this.log(`sidecars: import graph unavailable: ${(err as Error).message.split('\n')[0]}`);
       }
+    }
+
+    for (const file of [...reasons.keys()]) if (batch.named(load(file)) !== (batch.part === 'named')) reasons.delete(file);
+    if (batch.part === 'rest' && this.config.focus.mode === 'claim') {
+      // Nobody asked for these: the change reaches a page they visit. Those that ran before are the likeliest to matter.
+      const unasked = [...reasons].filter(([, trigger]) => trigger !== 'sidecar' && trigger !== 'claim').map(([file]) => file);
+      const ran = (file: string): number => (this.sidecarsRun.has(file) ? 0 : 1);
+      const over = unasked.sort((a, b) => ran(a) - ran(b) || (a < b ? -1 : 1)).slice(this.config.focus.maxScenarios);
+      for (const file of over) reasons.delete(file);
+      if (over.length > 0) this.log(`focus: ${over.length} scenario(s) over focus.maxScenarios (${this.config.focus.maxScenarios}) not replayed; name a still in the claim to replay its scenario`);
     }
 
     const jobs: ScenarioJob[] = [];
@@ -1338,7 +1518,10 @@ class Watcher {
     // Credit a message that beat the fs debounce; 50 ms slack covers Vite noticing the save first.
     // Only a `full-reload` or an `update` naming one of these files counts: Vite's URL paths are
     // `/<repo-relative path>`, and an update for some other module says nothing about them.
-    return this.barrier.waitForNextMessage(timeout, { since: startedAt - 50, files });
+    // A module that cannot accept its own update (`.ts`, `.js`) is announced by the importer that does (v0.14).
+    const graph = this.knownGraph;
+    const announced = graph ? files.flatMap((f) => (/\.(vue|css|scss|less)$/.test(f) ? [] : [...importersOf(graph, f)])) : [];
+    return this.barrier.waitForNextMessage(timeout, { since: startedAt - 50, files: [...new Set([...files, ...announced])] });
   }
 
   // ---- routes --------------------------------------------------------------
@@ -1354,10 +1537,8 @@ class Watcher {
     return layered.params;
   }
 
-  private async resolveScreen(
-    files: string[],
-    params: Record<string, string>,
-  ): Promise<{ targets: Target[]; unmapped: string[] }> {
+  /** The routes the changed files reach: `raw` at once, `pruned` when the model has had its say (A4; started, not awaited). */
+  private async startResolving(files: string[], params: Record<string, string>): Promise<{ raw: RouteResolution; pruned: Promise<RouteResolution>; graph: ImportGraph }> {
     let graph = await this.getGraph();
     const touchesRoutes = files.some((f) => this.isRouteFile(f));
     const unknown = files.some((f) => !graph.fileToRoutes.has(f) && !this.config.staticRoutes[f]);
@@ -1370,19 +1551,21 @@ class Watcher {
       // Imports may have changed; refresh after this batch so the next one sees them.
       this.graphStale = true;
     }
+    const raw = resolveRoutes(files, graph, { ...this.config, routeParams: params });
+    // A4 hook: a file that fans out to many routes is pruned to the likely ones (decision cached for `finish`). One at a
+    // time: the calls share a budget, and an earlier batch may have been put off with its call still out.
+    const pruned = this.pruning.then(() => pruneForWatch(this.config, this.decisions, this.dirs.statusDir, files, raw, graph, this.status.anchor));
+    this.pruning = pruned.catch(() => {});
+    return { raw, pruned, graph };
+  }
 
-    // A4 hook: a file that fans out to many routes is pruned to the likely ones (decision cached for `finish`).
-    const resolution = await pruneForWatch(
-      this.config,
-      this.decisions,
-      this.dirs.statusDir,
-      files,
-      resolveRoutes(files, graph, { ...this.config, routeParams: params }),
-      graph,
-      this.status.anchor,
-    );
-    for (const file of resolution.unmapped) this.log(`no route for ${file}`);
-    for (const skip of resolution.skipped) this.log(`skipped route ${skip.routeKey}: ${skip.reason}`);
+  /** Capture targets for the resolved routes that `wants` accepts, their params filled. */
+  private async screenTargets(
+    resolved: RouteResolution,
+    graph: ImportGraph,
+    wants: (r: { path?: string; routeKey: string; sourceFiles: string[] }) => boolean,
+  ): Promise<Target[]> {
+    const resolution = { routes: resolved.routes.filter(wants), skipped: resolved.skipped.filter(wants) };
     // v0.11 focus: claim screens and changed pages first; the other routes the change reaches are capped at maxImpact.
     const isHeadline = this.headlineTest(graph);
     if (isHeadline) {
@@ -1433,7 +1616,7 @@ class Watcher {
         discoveryMs: outcome.discoveryMs,
       });
     }
-    return { targets, unmapped: resolution.unmapped };
+    return targets;
   }
 
   /**
@@ -1537,11 +1720,11 @@ class Watcher {
   }
 
   /** Targets for routes whose session params were just set; a route cleared since is skipped. */
-  private addSessionTargets(keys: string[], targets: Map<string, Target>): void {
+  private addSessionTargets(keys: string[], targets: Map<string, Target>, wants: (r: { path: string; routeKey: string }) => boolean): void {
     const { routes } = readSessionParams(this.files.sessionParams);
     for (const routeKey of keys) {
       const entry = routes[routeKey];
-      if (!entry) continue;
+      if (!entry || !wants({ path: entry.path, routeKey })) continue;
       targets.set(entry.path, { path: entry.path, routeKey, url: joinUrl(this.config.appUrl, entry.path), trigger: 'params', paramsFrom: 'session', tier: 'headline' });
     }
   }
@@ -1638,9 +1821,9 @@ class Watcher {
     targets: Map<string, Target>,
     params: Record<string, string>,
     tree: string,
+    screens: ReadonlySet<string>,
     force?: { trigger: Trigger; sourceFile: string },
   ): Promise<Map<string, Trigger>> {
-    const screens = this.claimScreens();
     const scenarios = new Map<string, Trigger>();
     if (screens.size === 0) return scenarios;
     let knownKeys: string[] = Object.values(this.config.staticRoutes).flat();
@@ -1651,7 +1834,14 @@ class Watcher {
       this.log(`claim: import graph unavailable: ${(err as Error).message.split('\n')[0]}`);
     }
     const carry = this.carryCheck(tree);
-    const stands = async (route: string, deps: FrameDependencies): Promise<boolean> => !force && screenReady((await carry(route, deps)).state);
+    const motion = await this.motionEnabled();
+    const stands = async (route: string, deps: ClaimDependencies): Promise<boolean> => {
+      if (force) return false;
+      const { state, frame } = await carry(route, deps);
+      // Replayed as a smoke check before the claim named it, so without a clip: run it again for the recording.
+      const unrecorded = motion && deps.sidecarFile !== undefined && !frame?.clip && (frame?.trigger === 'screen' || frame?.trigger === 'backend');
+      return screenReady(state) && !unrecorded;
+    };
     const trigger = force?.trigger ?? 'claim';
     const added: string[] = [];
     for (const screen of [...screens].sort()) {
@@ -1695,11 +1885,8 @@ class Watcher {
     if (this.config.sidecars.length > 0) {
       for (const file of findSidecarFiles(this.config.repoDir, this.config.sidecars)) {
         const sidecar = loadSidecar(this.config.repoDir, file);
-        const named = sidecar.stills.some((still) =>
-          screenLabels({ route: '', routeKey: '', sourceFiles: [], via: 'sidecar', scenario: { file, name: sidecar.name, still } }).some((label) => screens.has(normalizeScreen(label))),
-        );
-        if (!named) continue;
-        const deps = { keys: scenarioRouteKeys(sidecar, knownKeys), sidecarFile: file };
+        if (!namesScenario(sidecar, screens)) continue;
+        const deps = { keys: scenarioRouteKeys(sidecar, knownKeys), sidecarFile: file, scenarioHash: sidecar.hash };
         let standing = true;
         for (const still of sidecar.stills) if (!(await stands(sidecarRoute(file, still), deps))) standing = false;
         if (!standing) {
@@ -1718,10 +1905,15 @@ class Watcher {
    * Whether a route (or a sidecar still) has a frame that stands at `tree`: one at that tree, or a clean one at an
    * earlier tree that nothing changed since can reach, by the rules `finish` carries frames forward with.
    */
-  private carryCheck(tree: string): (route: string, deps: FrameDependencies) => Promise<{ state: ClaimScreenState; frame?: Frame; reason?: string }> {
+  private carryCheck(tree: string): (route: string, deps: ClaimDependencies) => Promise<{ state: ClaimScreenState; frame?: Frame; reason?: string }> {
     const diffs = new Map<string, Promise<string[] | null>>();
     let check: Promise<ReturnType<typeof staleCheck> | null> | null = null;
     return async (route, deps) => {
+      // The tree hash does not cover a gitignored scenario: its frame stands only while the text is the one it ran.
+      const last = this.timeline.latest(route);
+      if (last && deps.scenarioHash !== undefined && last.scenarioHash !== deps.scenarioHash) {
+        return { state: 'missing', reason: `stale: ${deps.sidecarFile} changed since its last frame` };
+      }
       const atTree = this.timeline.latestAtTree(route, tree);
       if (atTree) return atTree.status === 'clean' ? { state: 'clean', frame: atTree } : { state: 'not-clean', frame: atTree, reason: atTree.reasons[0] ?? atTree.status };
       const older = this.timeline.latest(route);
@@ -1815,7 +2007,7 @@ class Watcher {
       }
       let worst: ClaimScreenStatus | null = null;
       for (const sidecar of sidecars) {
-        const deps = { keys: scenarioRouteKeys(sidecar, knownKeys), sidecarFile: sidecar.file };
+        const deps = { keys: scenarioRouteKeys(sidecar, knownKeys), sidecarFile: sidecar.file, scenarioHash: sidecar.hash };
         for (const still of sidecar.stills) {
           const labels = screenLabels({ route: '', routeKey: '', sourceFiles: [], via: 'sidecar', scenario: { file: sidecar.file, name: sidecar.name, still } });
           if (!labels.some((label) => normalizeScreen(label) === screen)) continue;
@@ -1898,7 +2090,7 @@ class Watcher {
     this.requestSeen = request.rev;
     this.log(`claim request from ${request.from}: capturing the claim screens${this.running ? ' before the rest of the running batch' : ''}`);
     this.newWork = true;
-    this.merge({ screen: [], backend: [], sidecar: [], claim: true, requestRev: request.rev, startedAt: Date.now(), attempts: 0 });
+    this.merge({ screen: [], backend: [], sidecar: [], claim: true, requestRev: request.rev, wanted: [...(request.routes ?? []), ...(request.sidecars ?? [])], startedAt: Date.now(), attempts: 0 });
     if (!this.warmingUp) this.running ??= this.drain();
     this.refreshPending();
     this.writeStatus();
@@ -1912,6 +2104,12 @@ class Watcher {
   private loadGraph(): Promise<ImportGraph> {
     const build = this.opts.buildGraph ?? ((config: Config) => buildImportGraph(config));
     const promise = build(this.config);
+    promise.then(
+      (graph) => {
+        if (this.graph === promise) this.knownGraph = graph;
+      },
+      () => {},
+    );
     promise.catch(() => {
       if (this.graph === promise) this.graph = null; // retry on next use
     });
@@ -1935,6 +2133,19 @@ class Watcher {
 
   // ---- status and logging --------------------------------------------------
 
+  /**
+   * v0.14: how much of what was asked for by name (the claim, a claim request) may still get a frame: claim-tier captures
+   * left in the running batch, plus those waiting for the next one. At 0, `finish` has nothing more to wait for.
+   */
+  private askedLeft(): number {
+    const pending = this.pending;
+    let left = this.debouncing || this.listing ? 1 : 0;
+    left += this.status.remaining?.claim ?? 0;
+    if (!pending) return left;
+    if (pending.claim || pending.screen.size + pending.backend.size + pending.sidecar.size + pending.params.size > 0) left++;
+    return left + [...pending.retry.values()].filter((t) => t.tier === 'claim').length + pending.retrySidecars.size;
+  }
+
   private setState(state: DaemonState): void {
     if (this.stopped && state !== 'stopped') return;
     this.status.state = state;
@@ -1950,6 +2161,7 @@ class Watcher {
 
   private writeStatus(): void {
     this.status.barrier = this.barrier?.state === 'connected' ? 'vite-hmr' : 'timeout-only';
+    this.status.askedLeft = this.askedLeft();
     // `finish` records its outcome in this same file; keep it across the watcher's own rewrites.
     try {
       const existing = (JSON.parse(fs.readFileSync(this.files.status, 'utf8')) as Partial<Status>).lastFinish;
