@@ -47,7 +47,7 @@ describe('triage', () => {
     });
   });
 
-  it('says when console errors are all that is wrong (v0.14)', () => {
+  it('says when console errors are all that is wrong (v0.15)', () => {
     expect(triage({ ...healthy, consoleErrors: ['a'], pageErrors: ['b'] }).onlyConsoleErrors).toBeUndefined();
     expect(triage({ ...healthy, consoleErrors: ['a'], appRootChildCount: 0 }).onlyConsoleErrors).toBeUndefined();
     expect(triage({ ...healthy, consoleErrors: ['a'], visibleSpinnerCount: 1 }).onlyConsoleErrors).toBeUndefined();

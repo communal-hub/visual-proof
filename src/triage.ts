@@ -20,7 +20,7 @@ export interface TriageResult {
   status: FrameStatus;
   reasons: string[];
   /**
-   * v0.14: set when console errors are all that is wrong with the page: `finish` does not hold them against a change when
+   * v0.15: set when console errors are all that is wrong with the page: `finish` does not hold them against a change when
    * the page logged the same ones at the merge-base.
    */
   onlyConsoleErrors?: true;

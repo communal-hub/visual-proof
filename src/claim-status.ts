@@ -91,7 +91,7 @@ export interface ClaimRequest {
   rev: number;
   from: string;
   at: string;
-  /** v0.14: what else to capture with the claim screens (`finish`: headlines without a frame): route paths or keys, and sidecar files. */
+  /** v0.15: what else to capture with the claim screens (`finish`: headlines without a frame): route paths or keys, and sidecar files. */
   routes?: string[];
   sidecars?: string[];
 }

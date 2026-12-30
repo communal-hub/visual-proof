@@ -65,7 +65,7 @@ export function renderedFilesScript(appRoot: string, limit = MAX_RENDERED_FILES 
  * In-page script: the `__file` of every mounted component that shows nothing because it is hidden: it has elements, and
  * none of them (nor anything inside them) is displayed (`display: none` on it or above it, `visibility: hidden`). A
  * component without elements of its own (a provider, a `v-if` left out) is not listed, nor is one with another instance
- * that does show. `finish` does not count a hidden component as rendered (v0.14).
+ * that does show. `finish` does not count a hidden component as rendered (v0.15).
  */
 export function hiddenFilesScript(appRoot: string): string {
   return `(() => {

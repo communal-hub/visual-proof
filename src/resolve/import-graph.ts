@@ -20,7 +20,7 @@ export interface ImportGraph {
   /** Repo-relative POSIX file -> sorted route patterns that (transitively) render it. */
   fileToRoutes: Map<string, string[]>;
   routes: RouteInfo[];
-  /** v0.14: file -> the files that import it (directly). Absent on hand-made graphs. */
+  /** v0.15: file -> the files that import it (directly). Absent on hand-made graphs. */
   importers?: Map<string, string[]>;
   /** Human-readable notes about imports or components the graph could not follow. */
   unresolved: string[];

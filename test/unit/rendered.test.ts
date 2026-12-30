@@ -121,7 +121,7 @@ describe('normalizeRenderedFiles', () => {
   });
 });
 
-describe('hiddenFilesScript (v0.14)', () => {
+describe('hiddenFilesScript (v0.15)', () => {
   const dom = (visible: boolean, inner: boolean[] = []) => ({ nodeType: 1, checkVisibility: () => visible, querySelectorAll: () => inner.map((v) => ({ checkVisibility: () => v })) });
   const node = (visible: boolean, inner: boolean[] = [], ...children: unknown[]): VNode => ({ type: 'div', el: dom(visible, inner), children });
   const hidden = (tree: VNode): string[] => {

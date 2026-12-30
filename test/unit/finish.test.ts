@@ -10,7 +10,8 @@ import { scenarioHash, sidecarRoute } from '../../src/sidecar.js';
 import { setSessionParams } from '../../src/resolve/session-params.js';
 import { Timeline, type NewFrame } from '../../src/timeline.js';
 import type { FrameStatus } from '../../src/triage.js';
-import { commitAll, git, initRepo, tmpDir, write } from './helpers.js';
+import { commitAll, git, initRepo, png, tmpDir, write } from './helpers.js';
+import { resetFfmpegProbes } from '../../src/replay.js';
 
 let repo: string;
 let dirs: Dirs;
@@ -274,6 +275,17 @@ describe('runFinish', () => {
     expect(fs.readFileSync(result.proofBlockPath, 'utf8')).toContain('- no route for src/orphan/Lonely.vue');
   });
 
+  it('skips a screen file the branch deleted with a note instead of failing for no route', async () => {
+    editAndCommit('src/pages/A.vue');
+    fs.rmSync(path.join(repo, 'src/pages/C.vue'));
+    commitAll(repo, 'delete C');
+    await frame('/a');
+    const result = await finish({ buildGraph: async () => graph({ 'src/pages/A.vue': ['/a'] }) });
+    expect(result.failures).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(result.notes).toContain('src/pages/C.vue was deleted on this branch: nothing renders it, so there is no screen to prove; skipped');
+  });
+
   it('fails a route whose params are unfilled with the params set command, the tiers tried and the advice', async () => {
     configure({ routeParams: {}, paramDiscovery: 'off' });
     editAndCommit('src/pages/B.vue');
@@ -493,6 +505,26 @@ describe('runFinish', () => {
     expect(result.ok).toBe(false);
     expect(result.failures.some((f) => f.startsWith('truncated: finish budget of 1 ms exceeded'))).toBe(true);
     expect(fs.readFileSync(result.proofBlockPath, 'utf8')).toContain('truncated');
+  });
+
+  it('a budget that runs out while the replay is built skips the replay with a note, not the proof', async () => {
+    resetFfmpegProbes();
+    const bin = tmpDir('vp-finish-bin-');
+    // An ffmpeg that takes longer to answer than the whole budget.
+    fs.writeFileSync(path.join(bin, 'ffmpeg'), '#!/bin/bash\nsleep 3\necho "ffmpeg version 0.0-fake"\n', { mode: 0o755 });
+    configure({ replay: { enabled: true } });
+    editAndCommit('src/pages/A.vue');
+    await frame('/a');
+    const timeline = new Timeline(dirs.scratchDir, config.maxFrames);
+    await png(timeline.pngPath(timeline.list().at(-1)!), 1280, 800);
+    const t0 = Date.now();
+    const result = await finish({ budgetMs: 800, env: { ...env, PATH: `${bin}:/bin:/usr/bin` } });
+    expect(Date.now() - t0).toBeLessThan(2500);
+    expect(result).toMatchObject({ ok: true, truncated: false, failures: [] });
+    expect(result.replay).toBeUndefined();
+    expect(result.notes).toContain('replay skipped: the finish budget of 800 ms ran out while it was being built');
+    expect(result.routes).toEqual([expect.objectContaining({ route: '/a', status: 'clean' })]);
+    resetFfmpegProbes();
   });
 
   it('truncates when a step never returns, within the budget', async () => {
@@ -1278,7 +1310,7 @@ describe('sidecar scenarios in finish', () => {
     scenario('goto /a\nclik [x]\nstill s\n');
     commitAll(repo, 'add sidecar');
     const result = await finishSc();
-    expect(result.failures).toEqual([`sidecar ${SC}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login)`]);
+    expect(result.failures).toEqual([`sidecar ${SC}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login, viewport)`]);
     expect(result.routes).toEqual([]);
   });
 
@@ -1304,7 +1336,7 @@ describe('sidecar scenarios in finish', () => {
     expect((await finishSc()).routes.map((r) => r.via)).toEqual(['screen']);
   });
 
-  describe('gitignored (v0.14)', () => {
+  describe('gitignored (v0.15)', () => {
     const BODY = 'goto /a\nstill modal\n';
     const claim = (text: string) => write(dirs.statusDir, 'claim.md', text);
     const localFrame = (body = BODY, extra: Partial<NewFrame> & { tree?: string } = {}) => stillFrame('modal', 'clean', { scenarioHash: scenarioHash(body), ...extra });
@@ -1656,7 +1688,7 @@ describe('carrying frames forward (an earlier clean frame stands when nothing it
   });
 });
 
-describe('v0.14: waiting only for what can still come', () => {
+describe('v0.15: waiting only for what can still come', () => {
   const requestFile = () => path.join(dirs.statusDir, 'claim-request.json');
   const readRequest = () => JSON.parse(fs.readFileSync(requestFile(), 'utf8'));
   const writeStatus = (extra: Record<string, unknown>): void => {
@@ -1689,7 +1721,7 @@ describe('v0.14: waiting only for what can still come', () => {
   });
 });
 
-describe('v0.14: a proof says what it does not show', () => {
+describe('v0.15: a proof says what it does not show', () => {
   const claim = (text: string): void => {
     fs.mkdirSync(dirs.statusDir, { recursive: true });
     fs.writeFileSync(path.join(dirs.statusDir, 'claim.md'), text);

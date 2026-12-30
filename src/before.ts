@@ -61,7 +61,7 @@ export interface BeforeCapture {
   status: string;
   frameId?: string;
   error?: string;
-  /** v0.14: where the page ended, when the merge-base frontend redirected it. */
+  /** v0.15: where the page ended, when the merge-base frontend redirected it. */
   finalPath?: string;
   /** v0.13: the frame was captured by an earlier run at the same merge-base; nothing was captured now. */
   already?: boolean;
@@ -128,7 +128,7 @@ export async function runBefore(config: Config, opts: BeforeOptions = {}): Promi
 
   const timeline = new Timeline(path.join(dirs.scratchDir, BEFORE_SCRATCH), config.maxFrames);
   // v0.13: a scenario's text, committed or (with workingTreeSidecars) as it is now; an uncommitted one is said, not skipped
-  // silently. A gitignored one (v0.14) is never committed, so it is always replayed as it is now.
+  // silently. A gitignored one (v0.15) is never committed, so it is always replayed as it is now.
   const local = await ignoredFiles(config.repoDir, scenarioFiles);
   const scenarios: Array<{ file: string; text: string }> = [];
   for (const file of scenarioFiles) {
@@ -142,21 +142,21 @@ export async function runBefore(config: Config, opts: BeforeOptions = {}): Promi
     }
     scenarios.push({ file, text });
   }
-  // v0.13: a before frame at the merge-base tree is already the answer (an earlier \`before\`, or \`before --claim\` run
-  // while the agent coded); the merge-base does not move with the agent's commits.
+  // v0.13: a clean before frame at the merge-base tree is already the answer (an earlier \`before\`, or \`before --claim\`
+  // run while the agent coded); the merge-base does not move with the agent's commits. A frame that is not clean (an
+  // error, a blank page from a cold merge-base Vite, a failed sidecar step) is taken again: finish does not show it.
   const todoRoutes = routes.filter((route) => {
     const target = concrete(route.route);
     const frame = target === null ? undefined : (timeline.latestAtTree(target, base.tree) ?? timeline.latestAtTree(route.routeKey, base.tree));
-    // v0.14: a frame that was not clean (a spinner, an error while Vite was cold) is worth another try, not an answer.
-    if (frame?.status !== 'clean') return true;
-    result.captures.push({ label: route.route, status: frame.status, frameId: frame.id, already: true });
-    return false;
+    const reuse = frame?.status === 'clean';
+    if (reuse) result.captures.push({ label: route.route, status: frame.status, frameId: frame.id, already: true });
+    return !reuse;
   });
   const todoScenarios = scenarios.filter(({ file, text }) => {
     const sidecar = parseSidecar(text, file);
     const hash = scenarioHash(text);
     const frames = sidecar.stills.map((still) => timeline.latestAtTree(sidecarRoute(file, still), base.tree));
-    if (sidecar.stills.length === 0 || frames.some((f) => !f || f.status !== 'clean' || f.scenarioHash !== hash)) return true;
+    if (sidecar.stills.length === 0 || frames.some((f) => !f || f.scenarioHash !== hash || f.status !== 'clean')) return true;
     sidecar.stills.forEach((still, i) => result.captures.push({ label: `sidecar ${sidecar.name} / ${still}`, status: frames[i]!.status, frameId: frames[i]!.id, already: true }));
     return false;
   });

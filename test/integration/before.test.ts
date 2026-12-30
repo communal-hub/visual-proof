@@ -3,6 +3,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BEFORE_SCRATCH, mergeBase } from '../../src/before-base.js';
 import { runBefore, startDevServer } from '../../src/before.js';
+import { probeFfmpeg } from '../../src/replay.js';
 import { Browser } from '../../src/browser.js';
 import { Timeline } from '../../src/timeline.js';
 import { createHarness, type Harness } from './harness.js';
@@ -81,5 +82,14 @@ describe('visual-proof before, then finish', () => {
     expect(home.role).toBe('headline');
     expect(home.before).toMatchObject({ status: 'clean', commit: base.commit });
     expect(finish.proofBlock).toContain('alt="/ (before)"');
+
+    // The replay shows the same pair: the home page before, then after, on the part that changed.
+    const ffmpeg = await probeFfmpeg();
+    if (ffmpeg.found && ffmpeg.x264) {
+      expect(finish.replay).toMatchObject({ screens: 1, changed: 1, clips: 0 });
+      expect(finish.replay!.frames).toBeGreaterThanOrEqual(2);
+      expect(finish.proofBlock).toContain('· 1 screen(s), ');
+      if (process.env.VP_KEEP_REPLAY) fs.copyFileSync(finish.replay!.path, process.env.VP_KEEP_REPLAY);
+    }
   }, 240_000);
 });

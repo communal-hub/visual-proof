@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### Gitignored scenarios
+
 - Sidecar scenarios no longer have to be committed: ignore `.visual-proof/` whole. `finish` reads a gitignored
   scenario from disk and expects it when the claim names one of its stills or it visits an expected route; it is a
   headline when claimed or saved in this watcher session. `before` replays it as it is on disk without a flag.
@@ -23,8 +25,7 @@
   `before` reaches the merge-base server the same way when it speaks the same scheme as the dev server.
 - Recorded scenarios move and type faster, and the rest after each action exists in the clip only.
 - A saved `.ts` or `.js` module no longer waits the full 500 ms for an HMR message: the importer's update counts.
-- `finish` reads committed scenarios in one git process. `before` captures routes side by side, and captures a before
-  frame that was not clean again.
+- `finish` reads committed scenarios in one git process. `before` captures routes side by side.
 
 ### More accurate
 
@@ -36,6 +37,63 @@
 - Changed files used by routes but outside `screenGlobs` are named in a note.
 - A route's newest frame is evicted last, so a claimed screen captured early survives a long session.
 - "Failed to load resource" console errors say which address failed.
+
+### Features
+
+- Sidecar verb `viewport <phone | tablet | width height>`: resizes the page for the steps after it, so a scenario can
+  take a phone-width still (`viewport phone`, 375 by 812) without a hand-written Playwright script. Stills are as wide
+  as the viewport; the next scenario starts at the configured size. A scenario with a `viewport` step gets stills and
+  no motion clip.
+
+### Fixes
+
+- `before` reuses only clean before frames. A frame that is an error, blank (captured while the merge-base Vite was
+  cold) or loading, and a sidecar with any still that is not clean (a failed step), is captured again on the next run,
+  instead of being kept until its line was deleted from `before/index.jsonl` by hand.
+- The watcher no longer loses captures it gave up on. Routes and sidecars dropped after `giving up after repeated
+  changes`, and a batch refused for a stale freshness marker, are queued again by the next save (one that writes the
+  same bytes included) or the next claim request (`finish`, `ready --claim`). Before, saves with identical content
+  were ignored, so only a real edit brought them back.
+- A (re)started watcher counts the first save of each file the branch changed even when the bytes are the same, so
+  re-saving the changed files after a restart captures them again (the v0.13 content check had made such saves no-ops).
+- `finish` no longer fails a complete proof with `truncated: finish budget of ... ms exceeded` when the budget runs out
+  while the replay video is built (the ffmpeg probe, rendering the shots and the encode, which grow with the screens
+  and sidecar clips). The replay is skipped with a note, `replay skipped: the finish budget of 25000 ms ran out while
+  it was being built`, and no video is left in the artifact dir. Running out earlier (reading frames, decisions) is
+  still a truncation.
+- A sidecar `fill` selector may hold spaces inside brackets or parentheses without quoting it:
+  `fill [data-test="first name"] Ada` and `fill input:near(:text("First name")) Ada` take the whole selector. Before,
+  it ended at the first space (a quoted selector, `fill "[data-test='first name']" Ada`, already worked). A bracket
+  that never closes ends the selector at the first space, as before.
+- `finish` skips a screen file the branch deleted with a note (`src/pages/Old.vue was deleted on this branch: nothing
+  renders it, so there is no screen to prove; skipped`) instead of failing with `no route for src/pages/Old.vue`.
+  `classify` still flags a path that reaches no route, existing or not, since it is also asked about planned files.
+
+## 0.14.0
+
+The replay video is about the change. It used to be the session: every frame the watcher captured, in the order
+captured, 1.2 s each, whole pages scaled down to fit, captioned with the route, the source file and the time. A
+screen saved ten times showed ten times, nothing said what had changed, and a change far down a long page was a few
+pixels tall.
+
+### Changed
+
+- The replay has one scene per headline, in the order of the proof block, from its still at HEAD. A screen with a
+  merge-base still (`visual-proof before`) shows `BEFORE`, then `AFTER`, on the same part of the page; a small
+  change gets a closer look at 2x. A screen whose stills do not differ says `NO VISIBLE CHANGE`; one without a
+  before still says `NEW`.
+- The picture is the page at full size around the change (the stills are compared to find it), with the change
+  ringed, instead of the whole page scaled to fit.
+- The bar under the picture says which screen this is, its place (`2/5`), and what the change should show there
+  (the screen's line in the claim, else its caption), in place of the source file and capture time. The video ends
+  on a card with the number of screens and the impact smoke check.
+- A sidecar scenario's clip stands for its stills, which are no longer shown again after it (one that differs from
+  its before still follows as a pair). Clip captions no longer repeat the scenario name on every step.
+- The proof block line counts screens: `[Replay](...) · 3 screen(s), 9 s`. `finish --json`'s `replay` gains
+  `screens` and `changed`; `frames` now counts the shots shown.
+- `replay.maxFrames` caps the headlines shown (the first ones) rather than the session frames (the latest).
+  `replay.secondsPerFrame` is the pace: a before still shows that long, an after still one and a half times as long.
+- `replay.maxHeight` is unused (the canvas is always the viewport); it is still accepted.
 
 ## 0.13.0
 

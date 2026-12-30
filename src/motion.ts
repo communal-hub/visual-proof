@@ -128,7 +128,7 @@ export interface Point {
 /** Pause between two mouse moves of a glide (about one 60 Hz frame). */
 export const GLIDE_STEP_MS = 16;
 
-/** How long a glide over `distance` px takes: quick, since the scenario really waits for it (v0.14; it was 280 to 900 ms). */
+/** How long a glide over `distance` px takes: quick, since the scenario really waits for it (v0.15; it was 280 to 900 ms). */
 export function glideMs(distance: number): number {
   return Math.round(Math.min(400, Math.max(160, 120 + distance * 0.3)));
 }
@@ -153,7 +153,7 @@ export function typingDelayMs(length: number): number {
   return Math.round(Math.min(40, Math.max(4, 450 / Math.max(1, length))));
 }
 
-/** How long the clip rests after a click, fill or key press, so the viewer sees the page react. Clip time only (v0.14). */
+/** How long the clip rests after a click, fill or key press, so the viewer sees the page react. Clip time only (v0.15). */
 export const ACTION_PAUSE_MS = 350;
 
 // ---- the clip ----------------------------------------------------------------------

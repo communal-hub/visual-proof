@@ -8,7 +8,7 @@ import { classifier } from './globs.js';
 import { ensureDirs, resolveDirs, statusFiles, type Dirs } from './paths.js';
 import { buildImportGraph, type ImportGraph } from './resolve/import-graph.js';
 import { Carrier } from './carry.js';
-import { buildReplay, type ReplayResult } from './replay.js';
+import { buildReplay, type ReplayResult, type ReplayScreen } from './replay.js';
 import { concretePath, resolveRoutes } from './resolve/routes.js';
 import {
   FAILED_STILL,
@@ -106,7 +106,7 @@ export interface RouteProof {
   role?: 'headline' | 'impact';
   /** v0.11, headlines only: why the route is one. */
   headlineReason?: HeadlineReason;
-  /** v0.14: the path the page redirected to: the still shows that page. */
+  /** v0.15: the path the page redirected to: the still shows that page. */
   redirectedTo?: string;
   /** v0.11, headlines only: the frame captured with the frontend at the merge-base (`visual-proof before`). */
   before?: BeforeProof;
@@ -200,6 +200,8 @@ interface State {
   noScreenChanges: boolean;
   truncated: boolean;
   replay?: ReplayResult;
+  /** Set while the replay is built: everything else is done, so running out of budget then costs only the replay. */
+  replaying?: boolean;
   /** Set once the result is final; a late-finishing step must not touch anything after that. */
   closed: boolean;
   /** A4 decisions: the summary footer and the advisory claim check, set once the decision phase is over. */
@@ -266,7 +268,9 @@ export async function runFinish(config: Config, opts: FinishOptions = {}): Promi
   core.catch(() => {}); // after an expiry its rejection must not go unhandled
   try {
     const outcome = await Promise.race([core.then(() => 'done' as const), expired]);
-    if (outcome === 'expired') state.truncated = true;
+    // The replay is optional and comes last: a budget that runs out while it is built leaves a complete proof block.
+    if (outcome === 'expired' && state.replaying) state.notes.push(`replay skipped: the finish budget of ${budgetMs} ms ran out while it was being built`);
+    else if (outcome === 'expired') state.truncated = true;
   } finally {
     clearTimeout(timer);
     state.closed = true;
@@ -330,7 +334,7 @@ async function gather(
   const screenFiles = changed.filter((f) => isScreen(f));
   const backendFiles = changed.filter((f) => !isScreen(f) && isBackend(f));
   const claimScreens = [...parseExpectations(state.claimText).keys()];
-  // A gitignored scenario (v0.14) never shows in the diff, so the claim naming one is what says there is something to prove.
+  // A gitignored scenario (v0.15) never shows in the diff, so the claim naming one is what says there is something to prove.
   const local = await ignoredFiles(config.repoDir, findSidecarFiles(config.repoDir, config.sidecars));
   const claimedLocal = claimedSidecars(config, local, claimScreens);
   if (state.closed) return;
@@ -400,6 +404,10 @@ async function gather(
   }
   for (const file of graphFailed ? [] : resolution.unmapped) {
     // (with no graph every file is unmapped; the graph failure above already says why)
+    if (!fs.existsSync(path.join(config.repoDir, file))) {
+      state.notes.push(`${file} was deleted on this branch: nothing renders it, so there is no screen to prove; skipped`);
+      continue;
+    }
     state.failures.push(`no route for ${file} (not reachable from routeFiles; add staticRoutes or ignoreScreenGlobs)`);
   }
 
@@ -435,11 +443,11 @@ async function gather(
     }
   }
 
-  // v0.14: a route the claim names is proved even when the diff does not lead to it.
+  // v0.15: a route the claim names is proved even when the diff does not lead to it.
   if (!graphFailed) expectClaimedRoutes(config, state, claimScreens, graph, seed.params, expected, unfilledKeys);
 
   // Sidecar scenarios at HEAD that were touched, or the claim names, or visit a route that is expected anyway, each still of which is expected
-  // too. A gitignored one (v0.14) is read from disk and has no diff to be touched in: it is expected when the claim names
+  // too. A gitignored one (v0.15) is read from disk and has no diff to be touched in: it is expected when the claim names
   // one of its stills or it visits an expected route, and counts as touched when it was saved in this watcher session.
   const knownKeys = new Set([...graph.routes.map((r) => r.path), ...Object.values(config.staticRoutes).flat(), ...expected.keys()]);
   const scenarios: ExpectedScenario[] = [];
@@ -661,7 +669,7 @@ async function gather(
   noteProvenance(state, list);
   checkRendered(config, state, [...list, ...impactList], cleanFrames);
   if (!state.closed && !state.truncated) await decide(config, dirs, state, runtime, graph, timeline, headlines);
-  if (!state.closed && state.failures.length === 0 && list.length > 0) await addReplay(config, dirs, opts, state, timeline, status?.sessionId, shortTree, clock.deadline, now);
+  if (!state.closed && state.failures.length === 0 && list.length > 0) await addReplay(config, dirs, opts, state, timeline, headlines, shortTree, clock.deadline, now);
 }
 
 // ---- focus and before/after (v0.11) ---------------------------------------------
@@ -842,7 +850,7 @@ function stillsNamed({ file, name, stills }: { file: string; name: string; still
 /** A claim line's screen that can only be meant as a route: a path without spaces. */
 const ROUTE_CLAIM = /^\/\S*$/;
 
-/** Expect a frame for every claimed route that the changes do not lead to (v0.14); one the app does not have is a failure. */
+/** Expect a frame for every claimed route that the changes do not lead to (v0.15); one the app does not have is a failure. */
 function expectClaimedRoutes(
   config: Config,
   state: State,
@@ -868,7 +876,7 @@ function expectClaimedRoutes(
   }
 }
 
-/** Say which claim lines name nothing that is checked (v0.14): a scenario that does not exist fails, other prose is a note. */
+/** Say which claim lines name nothing that is checked (v0.15): a scenario that does not exist fails, other prose is a note. */
 function noteUnmatchedClaims(state: State, claimScreens: string[], proofs: RouteProof[]): void {
   const have = new Set(proofs.flatMap((r) => screenLabels(r).map(normalizeScreen)));
   const unmatched = [...new Set(claimScreens.map(normalizeScreen))].filter((screen) => !have.has(screen) && !ROUTE_CLAIM.test(screen));
@@ -881,7 +889,7 @@ function noteUnmatchedClaims(state: State, claimScreens: string[], proofs: Route
 const OUTSIDE_GLOBS = 'changed, used by routes, but outside screenGlobs';
 const LOOKS_LIKE_SOURCE = /\.(vue|[cm]?[jt]sx?|css|scss|less)$/;
 
-/** Changed source files that pages import but that `screenGlobs` leaves out (v0.14): their effect is not proved, so say so. */
+/** Changed source files that pages import but that `screenGlobs` leaves out (v0.15): their effect is not proved, so say so. */
 function noteUnwatched(config: Config, state: State, changed: string[], graph: ImportGraph): void {
   const { isScreen, isBackend, isSidecar } = classifier(config);
   const ignored = picomatch(config.ignoreScreenGlobs, { dot: true });
@@ -891,7 +899,7 @@ function noteUnwatched(config: Config, state: State, changed: string[], graph: I
   state.notes.push(`${OUTSIDE_GLOBS}, so nothing was captured for: ${shown.join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`);
 }
 
-/** An error frame whose only problems are console errors that the page also logged at the merge-base (v0.14). */
+/** An error frame whose only problems are console errors that the page also logged at the merge-base (v0.15). */
 function sameErrorsBefore(frame: Frame, before: BeforeProof | undefined): boolean {
   if (!frame.onlyConsoleErrors || !before) return false;
   // Ids, ports and hashes differ between two loads of the same page.
@@ -913,26 +921,37 @@ function frameNumber(id: string | undefined): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** The replay video of this session's frames, when ffmpeg is on PATH and the budget allows. Only ever adds notes. */
+/** The replay video of the headlines, when ffmpeg is on PATH and the budget allows. Only ever adds notes. */
 async function addReplay(
   config: Config,
   dirs: Dirs,
   opts: FinishOptions,
   state: State,
   timeline: Timeline,
-  sessionId: unknown,
+  headlines: Map<RouteProof, Frame>,
   shortTree: string,
   deadline: number,
   now: () => number,
 ): Promise<void> {
   if (!config.replay.enabled) return;
-  const session = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
-  // The replay shows the headlines: impact routes are smoke-checked, not part of the story.
-  const impactKeys = new Set(state.routes.filter((r) => r.role === 'impact').flatMap((r) => [r.route, r.routeKey]));
+  const expected = parseExpectations(state.claimText);
+  // The replay tells the change: the headlines as the proof block has them. Impact routes are smoke-checked, not shown.
+  const screens: ReplayScreen[] = [];
+  for (const [route, frame] of headlines) {
+    if (!route.artifact) continue;
+    screens.push({
+      label: stillLabel(route),
+      text: expectationFor(route, expected) ?? route.caption,
+      after: route.artifact,
+      // A before frame that is not clean shows an error page, not the screen as it was.
+      before: route.before?.status === 'clean' ? route.before.artifact : undefined,
+      clip: timeline.clipPath(frame),
+    });
+  }
+  state.replaying = true;
   const outcome = await buildReplay({
-    frames: timeline.list({ sessionId: session }).filter((f) => !impactKeys.has(f.route) && !impactKeys.has(f.routeKey)),
-    pngPath: (frame) => timeline.pngPath(frame),
-    clipDir: (frame) => timeline.clipPath(frame),
+    screens,
+    summary: replaySummary(state, screens.length),
     config,
     artifactDir: dirs.artifactDir,
     scratchDir: dirs.scratchDir,
@@ -941,8 +960,20 @@ async function addReplay(
     remainingMs: deadline - now(),
   });
   if (state.closed) return;
+  state.replaying = false;
   state.notes.push(...outcome.notes);
   if (outcome.result) state.replay = outcome.result;
+}
+
+/** The replay's closing card: how many screens it showed, and what the smoke check of the other routes came to. */
+function replaySummary(state: State, screens: number): string[] {
+  const lines = [`Visual proof: ${plural(screens, 'screen')} at tree ${state.tree ? state.tree.slice(0, SHORT_TREE) : 'none'}`];
+  const impact = state.impact;
+  if (impact) {
+    const rest = impact.total - impact.clean;
+    lines.push(`${plural(impact.total, 'other route')} smoke-checked: ${impact.clean} clean${rest > 0 ? `, ${rest} not clean or not captured` : ''}`);
+  }
+  return lines;
 }
 
 /** Only Vue single-file components carry the `__file` the render check reads. */
@@ -955,7 +986,7 @@ const RENDER_CHECKED = /\.vue$/;
  * layouts count: they are in the mounted tree. Frames without the data (production build, non-Vue app, older
  * frames) cannot say either way, so they never fail a file; the skip is noted.
  */
-/** The changed-component check's view of a frame: components that are on the page but hidden do not count (v0.14). */
+/** The changed-component check's view of a frame: components that are on the page but hidden do not count (v0.15). */
 function showsFile(frame: Frame, file: string): boolean {
   return frame.renderedFiles!.includes(file) && !frame.hiddenFiles?.includes(file);
 }
@@ -1088,7 +1119,7 @@ const RECENT_EVENT_MS = 2000;
  * never waited for. While it waits, it asks the watcher to capture the claim screens ahead of whatever impact
  * routes it is busy with (`claim-request.json`). An idle daemon, or none, means the timeline is final.
  *
- * v0.14: the request lists the headlines without a frame, and `status.askedLeft` says how much of what was asked for can
+ * v0.15: the request lists the headlines without a frame, and `status.askedLeft` says how much of what was asked for can
  * still arrive. Once the watcher has answered and nothing is left, waiting is over, however long its queue: a route whose
  * params nothing fills, or whose capture failed, is reported at once. An idle watcher is asked too, when the working tree
  * is what HEAD has (its frame at HEAD may have been evicted, or never asked for).
@@ -1321,7 +1352,7 @@ function renderProofBlock(state: State): string {
   if (state.replay) {
     // A plain markdown link to an absolute path, like the stills, so the PR tool can rewrite it.
     const motion = state.replay.clips > 0 ? `, ${state.replay.clips} motion clip(s)` : '';
-    lines.push('', `[Replay](${linkTarget(state.replay.path)}) · ${state.replay.frames} frame(s), ${state.replay.seconds} s${motion}`);
+    lines.push('', `[Replay](${linkTarget(state.replay.path)}) · ${state.replay.screens} screen(s), ${state.replay.seconds} s${motion}`);
   }
 
   if (state.notes.length > 0) {

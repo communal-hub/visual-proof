@@ -5,7 +5,7 @@ warm, re-captures the affected screens of a Vite dev app every time you save, an
 `finish` turns the result into a proof block (headline stills plus a markdown summary)
 for HEAD. It fails loudly when a changed screen has no clean frame at HEAD.
 
-Status: A1 (capture core), the v0.3 capture-quality work, the v0.4 robustness and latency work (list-endpoint params, flake controls, tunable settle) the v0.6 model decisions (A4: image check, route pruning, claim verdict, captions, via OpenRouter) the v0.7 interaction work (sidecar scenarios, replay video) the v0.8 dynamic route params (session params, link discovery) the v0.9 motion replay (sidecar scenarios recorded as they run) the v0.11 focus and before/after work (claim-driven headlines, impact smoke, merge-base stills, one model for every decision) the v0.12 run-friction fixes (an impact cap before the claim exists, claim screens captured when the claim is written, frames kept through unrelated mid-capture changes, a quiet `finish --hook` while capture runs) and the v0.13 claim-first work (claim screens captured and reported before impact routes, `ready --claim`, a separate `finishWaitMs`, saves that change nothing ignored, `backendScope`, `sidecar try`, `before --claim`, `classify`, impact routes captured side by side). Vite apps only; Chromium only.
+Status: A1 (capture core), the v0.3 capture-quality work, the v0.4 robustness and latency work (list-endpoint params, flake controls, tunable settle) the v0.6 model decisions (A4: image check, route pruning, claim verdict, captions, via OpenRouter) the v0.7 interaction work (sidecar scenarios, replay video) the v0.8 dynamic route params (session params, link discovery) the v0.9 motion replay (sidecar scenarios recorded as they run) the v0.11 focus and before/after work (claim-driven headlines, impact smoke, merge-base stills, one model for every decision) the v0.12 run-friction fixes (an impact cap before the claim exists, claim screens captured when the claim is written, frames kept through unrelated mid-capture changes, a quiet `finish --hook` while capture runs) and the v0.13 claim-first work (claim screens captured and reported before impact routes, `ready --claim`, a separate `finishWaitMs`, saves that change nothing ignored, `backendScope`, `sidecar try`, `before --claim`, `classify`, impact routes captured side by side) and the v0.14 replay (one scene per headline: before, then after, on the part of the page that changed). Vite apps only; Chromium only.
 
 ## Install
 
@@ -61,7 +61,7 @@ Only `appUrl` is required.
 | `paramDiscovery` | `"links"` | `links` or `off`: last tier for a route with params nothing else fills; take an id from a link on its parent page; see "Dynamic route params" |
 | `sidecars` | `[".visual-proof/sidecars/*.vp"]` | globs (relative to the config dir) of sidecar scenario files; see "Sidecar scenarios" |
 | `roles` | `{}` | role name to login email, for `login <role>` in a sidecar (`login default` is `login.email`) |
-| `replay` | `{ "enabled": true, "maxFrames": 60, "secondsPerFrame": 1.2, "maxHeight": 1600, "motion": true }` | the replay video `finish` builds when ffmpeg is on PATH; `motion` records sidecar scenarios as clips for it; see "Replay video" |
+| `replay` | `{ "enabled": true, "maxFrames": 60, "secondsPerFrame": 1.2, "motion": true }` | the replay video `finish` builds when ffmpeg is on PATH: at most `maxFrames` headlines, paced by `secondsPerFrame`; `motion` records sidecar scenarios as clips for it; see "Replay video" |
 | `screenGlobs` | `src/**/*.vue` | files whose changes trigger a capture |
 | `ignoreScreenGlobs` | `[]` | files that match `screenGlobs` but are not screens |
 | `backendGlobs` | `[]` | backend files; a change re-captures routes already captured this session (as does a screen file with no route); see `backendScope` |
@@ -82,7 +82,7 @@ Only `appUrl` is required.
 | `blockHosts` | analytics and trackers, see below | hostname globs the browser cannot reach (replaces the default list; `[]` blocks nothing) |
 | `allowHosts` | `[]` | hostname globs exempt from `blockHosts` |
 | `maxFrames` | `200` | oldest frames are evicted beyond this; a route's newest frame goes last |
-| `finishBudgetMs` | `25000` | time `finish` has for its own work: reading frames, model decisions, the replay video. Waiting for the watcher is not counted (v0.13) |
+| `finishBudgetMs` | `25000` | time `finish` has for its own work: reading frames, model decisions, the replay video. Waiting for the watcher is not counted (v0.13). Running out while the replay is built only skips the replay |
 | `finishWaitMs` | `150000` | how long `finish` waits for the watcher to capture the headlines (impact routes are never waited for). With the default budget, `finish` stays under a 280 s agent shell limit |
 | `baseRef` | `main` | branch that `finish` diffs against |
 | `decisions` | see "Model decisions" | OpenRouter-backed checks at bounded decision points: `enabled`, `model`, `triage`, `prune`, `verdict`, `captions`, `budgetMs` |
@@ -291,11 +291,12 @@ still refund-modal
 | --- | --- |
 | `goto <route key or path>` | load a page. A route key (`/manage/invoices/:id`) is filled through `routeParams`, then `routeParamsFile`, then `paramSources`; a concrete path (`/manage/invoices/1?tab=2`) is used as is. Must start with `/` |
 | `click <selector>` | click the first match once it is visible. The rest of the line is the selector, spaces included |
-| `fill <selector> <text...>` | fill an input. The selector is the first word (or a quoted string when it has spaces); the text is the rest of the line, or one quoted string. `""` is empty text |
+| `fill <selector> <text...>` | fill an input. The selector is the first word, where spaces inside `[...]` or `(...)` do not end it (`[data-test="a b"]`), or a quoted string; the text is the rest of the line, or one quoted string. `""` is empty text |
 | `press <key>` | press a key on the page (`Enter`, `Escape`, `Control+A`) |
 | `wait <selector \| ms>` | wait until the selector is visible, or sleep `ms` (1 to 30000, `wait 500` or `wait 500ms`) |
 | `still <name>` | settle the page and take a still. Names are letters, digits, `.`, `_`, `-`, unique in the file |
 | `login <role>` | switch the session to that role's login email (`roles` in the config; `default` is `login.email`). A fresh session: cookies are cleared first |
+| `viewport <phone \| tablet \| width height>` | resize the page for the steps after it: `phone` is 375 by 812, `tablet` 768 by 1024, or give a width and height (240 to 3840, `viewport 414 896`). Stills are as wide as the viewport. The next scenario starts at the configured size again. A scenario with a `viewport` step gets stills but no motion clip, since a clip has one size |
 
 Nothing else. Blank lines and lines starting with `#` are skipped (a `#` later in a line belongs to the line:
 `click #submit` is an id selector). Quotes use `"..."` or `'...'` with the escapes `\\ \" \' \n \t`. A scenario
@@ -365,22 +366,49 @@ then `!.visual-proof/sidecars/`. One that is neither committed nor ignored is no
 
 ## Replay video
 
-At `finish`, when `ffmpeg` is on PATH, the session's frames (this daemon session, in the order captured, the
-latest `replay.maxFrames`, default 60) are put into `replay-<shortTree>.mp4` in the artifact dir, each shown for
-`replay.secondsPerFrame` (default 1.2 s). Every frame is scaled to fit and padded onto one canvas: the viewport
-width by the tallest frame, capped at `replay.maxHeight` (default 1600). A caption bar drawn by ffmpeg
-(`drawtext`) names the route or `sidecar <scenario> / <still>`, the source file and the capture time (HH:MM:SS,
-UTC), and flags a frame that is not clean. H.264, `yuv420p`, `faststart`, 10 fps, so it plays inline in a PR.
+At `finish`, when `ffmpeg` is on PATH, the headlines are put into `replay-<shortTree>.mp4` in the artifact dir: one
+scene per headline, in the order of the proof block (the first `replay.maxFrames`, default 60). The video is about
+the change, not the session: a screen shows once, as it is at HEAD, however often the watcher captured it (v0.14;
+until then the replay was every frame of the session in the order captured).
 
-The proof block links it with a plain markdown link to the absolute path, like the stills:
-`[Replay](/opt/cursor/artifacts/replay-1a2b3c4d.mp4) · 12 frame(s), 14.4 s`.
+**A scene.** What a screen shows depends on its merge-base still (see "Before / after"):
+
+| The screen has | The scene |
+| --- | --- |
+| a before still that differs | `BEFORE` for `replay.secondsPerFrame` (default 1.2 s), then `AFTER` for one and a half times that, both on the same part of the page; a small change gets `AFTER 2x`, a closer look, for another `secondsPerFrame` |
+| a before still with no pixel changed | one shot of the top of the page, marked `NO VISIBLE CHANGE` |
+| no before still (a new screen, `before` not run, or a before frame that is not clean) | one shot of the top of the page, marked `NEW` |
+| a recorded sidecar run | its motion clip (below); a still of it that differs from its before still comes again after the clip, as a pair |
+
+**The part that changed.** The two stills are laid over each other and compared at a quarter of their size (a
+one-pixel rendering wobble averages out). The picture is the page at full size, the width of the viewport and its
+height around the change: nothing is scaled down to fit, so a change far down a long page is as readable as one at
+the top. The change is ringed and the rest dimmed a little, in the before shot too, so the eye is in the right place
+when the picture flips. A change that pushes the rest of the page down marks everything below it; then the picture
+starts where the change starts and nothing is ringed. Rows only one still has (the page got longer or shorter) count
+as the change only when nothing else differs.
+
+**The bar.** Under the picture, drawn by ffmpeg (`drawtext`): which screen this is and its place (`2/5
+/facilities/3` or `2/5  sidecar booking / open`), under it what the change should show there (the screen's line in
+the claim, else its caption), and at the right end the badge. The video ends on a card with the number of screens
+and what the impact smoke check came to. Text is ASCII (typographic quotes and dashes are replaced) and cut to the
+width.
+
+H.264, `yuv420p`, `faststart`, the viewport's size plus the 64 px bar, 10 fps (25 with motion clips), so it plays
+inline in a PR. The proof block links it with a plain markdown link to the absolute path, like the stills:
+`[Replay](/opt/cursor/artifacts/replay-1a2b3c4d.mp4) · 3 screen(s), 9 s`. `finish --json` has it as `replay`:
+`screens`, `changed` (screens whose stills differ), `frames` (shots), `seconds`, `clips`, `captions`, `ms`.
 
 It only ever adds a note, never a failure: `replay skipped: ffmpeg not found`; `replay built without captions:
-...` when ffmpeg has no `drawtext` filter or no font (Homebrew's default `ffmpeg` has none; `ffmpeg-full` does);
-`replay skipped: ...` when there is no libx264, no frame, or the build does not fit in what is left of
-`finishBudgetMs` (ffmpeg is killed when it overruns); `replay failed: <ffmpeg's last line>`. It is built only
-when the proof has no failures. `replay.enabled: false` turns it off. `doctor` has a `sidecars` row (scenarios
-found, parse errors) and a `replay` row (ffmpeg found, version, drawtext).
+...` when ffmpeg has no `drawtext` filter or no font (Homebrew's default `ffmpeg` has none; `ffmpeg-full` does):
+the video then has no bar, no badges and no closing card, only the pictures and the ring; `replay skipped: ...`
+when there is no libx264, no headline with a still, or the build does not fit in what is left of `finishBudgetMs`
+(ffmpeg is killed when it overruns), or the budget runs out while it is built (`replay skipped: the finish budget of
+25000 ms ran out while it was being built`: the proof block is already complete, and passes without the video);
+`replay failed: <ffmpeg's last line>`. It is built only when the proof has no
+failures. `replay.enabled: false` turns it off. `replay.maxHeight` is no longer used (the canvas is the viewport)
+and is ignored. `doctor` has a `sidecars` row (scenarios found, parse errors) and a `replay` row (ffmpeg found,
+version, drawtext).
 
 ### Motion clips (v0.9)
 
@@ -397,21 +425,23 @@ magenta box (Playwright-only ones such as `text=...` cannot be applied there; th
 a still is taken (overlays hidden, scrollers grown, the full-page screenshot) the frames are dropped and that
 time is cut from the clip, so the viewer never sees the page being prepared. Stills never show the cursor.
 
-What changes in the run: the pacing (short glides and typing, under a second per step; since v0.14 the rest after
+What changes in the run: the pacing (short glides and typing, under a second per step; since v0.15 the rest after
 each action is added to the clip only, the scenario does not wait for it),
 and how a `fill` gets its value: the field is focused and typed into, and when typing does not end in the value
 (masked or date inputs) a plain fill finishes it, so the page ends where a fill would leave it. `click` is still
 Playwright's click, after the glide.
 
 Clips live in the scratch dir (`clips/<id>/`: the JPEGs and a `manifest.json`), are pointed to by the stills of
-the run (`clip` on the frame), and go when the last frame using them is evicted. At `finish` each clip and each
-run of stills is encoded at 25 fps on a viewport-sized canvas (tall stills are scaled to fit), captioned with the
-step being run (`sidecar <scenario> / <step>`) when `drawtext` works, and the parts are joined without
-re-encoding. A run's clip is shown where its first still was; when clips would add up to more than 120 s the
-newest win and older runs show as stills. The proof block line says how many: `· 14 frame(s), 21.3 s, 2 motion
-clip(s)`. When the motion encode would not fit the finish budget the replay is built from stills, with the note
-`replay shows stills only: ...`. Without an ffmpeg that has libx264 the watcher does not record at all (it logs
-`motion clips off: ...`). `replay.motion: false` brings back the stills-only replay and the unpaced runs.
+the run (`clip` on the frame), and go when the last frame using them is evicted. At `finish` the clip of each
+headline scenario's run at HEAD and each run of shots is encoded at 25 fps on the same canvas, and the parts are
+joined without re-encoding. The clip's bar names the scenario and the step being run (`2/5  sidecar booking`, then
+`click [data-test=next]`). The clip stands for the scenario's stills: it ends on them, so they are not shown again,
+except one that differs from its before still, which follows as a before/after pair. When clips would add up to
+more than 120 s the first ones play and later scenarios show as their stills. The proof block line says how many:
+`· 4 screen(s), 21.3 s, 2 motion clip(s)`. When the motion encode would not fit the finish budget the replay is
+built from stills, with the note `replay shows stills only: ...`. Without an ffmpeg that has libx264 the watcher
+does not record at all (it logs `motion clips off: ...`). `replay.motion: false` brings back the stills-only replay
+and the unpaced runs.
 
 ## Rendered-component check
 
@@ -432,7 +462,7 @@ src/components/Foo.vue never rendered on /foo; seed the state that shows it (Rec
 
 A file that rendered on some routes but not others gets a note. Frames with `renderedFiles: null`
 (or frames from older versions) skip the check with a note. `renderCheck: "warn"` turns the failure
-into a note, `"off"` disables the check and the capture-time walk. Since v0.14 a component that is mounted but hidden everywhere
+into a note, `"off"` disables the check and the capture-time walk. Since v0.15 a component that is mounted but hidden everywhere
 (`display: none`, `visibility: hidden`, such as a closed panel kept in the page) does not count as rendered: open it in
 a sidecar scenario. `doctor` reports the mode as
 the `renderCheck` capability.
@@ -452,7 +482,7 @@ solid magenta box in the still. The element keeps taking part in the layout, so 
 selector that matches nothing is ignored; one Playwright cannot parse is logged once and skipped.
 
 **Third-party blocking.** Blocked hosts do not resolve in the capture browser, so late trackers cannot
-change a still or add noise. (Since v0.14; before, and still behind an HTTP proxy, requests are intercepted, which
+change a still or add noise. (Since v0.15; before, and still behind an HTTP proxy, requests are intercepted, which
 switches the browser's cache off and downloads every module of the app again for each capture.) Chromium's resulting
 "Failed to load resource" line is not counted as a console error. (A script that depends on the blocked one can
 still throw its own error, which does count.) The default `blockHosts` is analytics and trackers only:
@@ -583,7 +613,7 @@ reported as soon as they are captured.
 
 **Order.** A batch is captured in rounds, and a round's frames are recorded as soon as it ends. The claimed routes are
 the first round, then each sidecar scenario with a still the claim names is a round of its own. They start before the
-rest of the batch is even worked out (v0.14): route pruning and filling other routes' params come later. Then come the other headlines (changed pages, `params set`
+rest of the batch is even worked out (v0.15): route pruning and filling other routes' params come later. Then come the other headlines (changed pages, `params set`
 routes, changed sidecars), then the impact routes and the scenarios replayed for them, at most `focus.maxScenarios` (default 3)
 of those per batch, without a recording: a shared component can reach more than a hundred scenarios of many seconds
 each. Routes run `focus.impactConcurrency` at a time (default: half the machine's cores, 1 to 4) as pages of one
@@ -592,7 +622,7 @@ browser context; a scenario never runs next to another capture (`login <role>` s
 **Preemption.** What the claim does not name stops between captures as soon as new work is queued (a save, a claim that names a
 new screen, a claim request). What it did not start goes to the next batch, which captures its own claim screens
 first. A claimed capture is put off only when the new save changes what it shows; a scenario then stops at its
-next step instead of running to the end (v0.14). Nothing is lost; the log says
+next step instead of running to the end (v0.15). Nothing is lost; the log says
 `preempted: N capture(s) of this batch moved behind new work (claim screens first)`.
 
 **`ready --claim`** (also `status --wait --claim`) returns once every screen the claim names has a clean frame that
@@ -636,7 +666,7 @@ being captured, by tier.
 HEAD is not waited for either. It writes a claim request that lists the headlines without a frame, so those jump ahead
 of whatever the watcher is busy with; an idle watcher is asked too when the working tree is what HEAD has. The watcher
 says in `status.json` how much of what was asked for can still arrive (`askedLeft`): at 0 `finish` stops waiting, so a
-route that cannot be opened is reported at once, not after the full wait (v0.14). The wait is bounded by `finishWaitMs` (default 150 s), and it does not eat
+route that cannot be opened is reported at once, not after the full wait (v0.15). The wait is bounded by `finishWaitMs` (default 150 s), and it does not eat
 `finishBudgetMs` (default 25 s), which is for `finish`'s own work: reading frames, decisions, the replay video. When
 the wait runs out, the failure names what was missing:
 `capture still in progress after 150.0 s (waiting for /facilities/3; claim: 0/1 captured; impact: 31 queued)`.
@@ -649,7 +679,7 @@ screens it behaves like `"session"`, and says so in the log. At `finish` the imp
 `not re-captured after the backend change (backendScope "claim")`, not as failures. Use it when `backendGlobs`
 includes generated or broad files (`lang/**`).
 
-**What the proof says it does not show (v0.14).** A route the claim names needs a frame even when the diff does not
+**What the proof says it does not show (v0.15).** A route the claim names needs a frame even when the diff does not
 lead to it; one the app does not have, or a `sidecar ...` line that matches no scenario, is a failure. Other claim lines
 that match nothing are a note. A route that redirected is marked with where it ended, and a redirect to a login page is
 an error whatever the login type. Console errors that the merge-base frame of the same headline logged too are a note,
@@ -681,11 +711,12 @@ yet. Exit codes: 0 every headline captured, 1 one could not be, 3 setup (no merg
 **Before the edits (v0.13).** `npx visual-proof before --claim` captures the screens the claim names (route lines,
 and the scenarios of `sidecar <name> / <still>` lines) instead of the headlines of the diff, so it works with an
 empty diff, before any commit. Write the claim, start it in the background, and code meanwhile: it is off the
-critical path. A screen that already has a before frame at the merge-base tree is not captured again (by `before
+critical path. A screen that already has a clean before frame at the merge-base tree is not captured again (by `before
 --claim` or by `before`; the merge-base does not move with your commits), and when all of them have one no server is
-started (`before /a at merge-base 1a2b3c4d: clean (captured earlier)`). Sidecars are replayed as committed; an
-gitignored one is replayed as it is on disk; any other uncommitted one is skipped with a note, or replayed from disk
-with `--working-tree-sidecars`. A claim line
+started (`before /a at merge-base 1a2b3c4d: clean (captured earlier)`). A before frame that is not clean (an error, a
+blank page captured while the merge-base Vite was cold, a sidecar whose step failed) is taken again on the next run,
+so rerunning `before` is the way to retry it. Sidecars are replayed as committed; a gitignored one is replayed as it is
+on disk; any other uncommitted one is skipped with a note, or replayed from disk with `--working-tree-sidecars`. A claim line
 that names neither a route nor a sidecar still is noted. Because it does not diff anything, it is also the way to
 capture before frames on a branch with no commits of its own yet.
 
@@ -777,8 +808,8 @@ carried one is noted (`/a carried forward from tree 1a2b3c4d: ...`) and listed a
 It never falls back to an earlier clean frame behind a newer one that is not clean.
 
 A changed screen file that maps to no route still fails `finish` (add `staticRoutes` or
-`ignoreScreenGlobs`), but the watcher now re-captures every route captured this session when one
-changes, exactly as for a backend change, so the other frames stay at HEAD. The diff anchor
+`ignoreScreenGlobs`); one the branch deleted is skipped with a note (nothing can render it). The watcher
+re-captures every route captured this session when an unmapped file changes, exactly as for a backend change, so the other frames stay at HEAD. The diff anchor
 (`anchor` in `status.json`, the commit `finish` diffs from when the base ref gives nothing) is kept
 in `anchors.json` keyed by repo root and branch: a restarted watcher on the same branch reuses the
 earliest anchor while it is still an ancestor of HEAD and less than 24 h old, otherwise it starts
@@ -796,7 +827,10 @@ as a whole. Kept frames are recorded at the tree after the capture (nothing they
 the dropped routes and scenarios are queued again (waiting on the HMR barrier for the screen files that changed), and
 the log says `kept N frame(s), discarded M: <why>; stale: /a (src/pages/A.vue)`. When this cannot be established (no
 import graph, git cannot compare the trees, a trigger that only counts events) the whole batch is discarded and
-re-queued as before. Either way a batch is re-queued at most twice (`giving up after repeated changes`).
+re-queued as before. Either way a batch is re-queued at most twice (`giving up after repeated changes`). What was
+given up on, and a batch refused for a stale freshness marker, is not dropped: the next save (even one that writes
+the same bytes) or the next claim request from `finish` or `ready --claim` queues it again, logged as
+`<why>: capturing again what was given up on (/a, ...)`.
 
 **Saves that change nothing (v0.13).** The watcher compares content, not events. It knows every watched file's git
 blob id from the tree it started at, and remembers the content of each file at its last event; a write that leaves
@@ -805,7 +839,10 @@ a file as it was (a `touch`, an amend or a pre-commit hook that rewrites the sam
 logged as `ignored: lang/en-CA.json written with the same content (nothing to capture)`. The content is read when the event is
 handled, so a save and its revert that both land before that are seen as no change, like the file as it ended up. A file the starting tree
 does not have (a gitignored one) counts on its first event and is remembered from then on. Files over 16 MB are not
-hashed and always count.
+hashed and always count. The files the branch changed (against `baseRef`, plus uncommitted ones) are left out of the
+starting content: a restarted watcher has lost what was pending, so the first save of each after it starts counts
+even with the same bytes, and a supervisor that re-saves the branch's changed files after a restart gets them
+captured again.
 
 **Sidecar edits (v0.13).** A sidecar file only ever makes its own run stale: a change during a capture that touched
 only sidecar files keeps every route frame even when there is no import graph, and a sidecar edit (or amend) replays

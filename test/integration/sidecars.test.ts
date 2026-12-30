@@ -5,6 +5,7 @@ import { Browser, type ScenarioPlan } from '../../src/browser.js';
 import { parseSidecar, sidecarRoute } from '../../src/sidecar.js';
 import type { FrameEvent } from '../../src/watch.js';
 import { createHarness, harnessFiles, type Harness } from './harness.js';
+import { pngSize } from './png.js';
 
 let h: Harness | null = null;
 afterEach(async () => {
@@ -147,7 +148,7 @@ describe('sidecar scenarios', () => {
     h.commitAll('typo');
     const result = await h.finish();
     expect(result.ok).toBe(false);
-    expect(result.failures).toEqual([`sidecar ${file}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login)`]);
+    expect(result.failures).toEqual([`sidecar ${file}:2: unknown verb "clik" (the verbs are goto, click, fill, press, wait, still, login, viewport)`]);
   });
 
   it('a step that fails after the last still leaves a failed frame, and finish fails on it', async () => {
@@ -260,6 +261,27 @@ describe('Browser.runScenario limits', () => {
       expect(result.failure?.reason).toMatch(/scenario exceeded/);
       expect(result.stills.map((s) => [s.name, s.failed])).toEqual([['never-reached', true]]);
       expect(result.stills[0]!.signals.stepFailure).toMatch(/^line \d+ wait 1500: scenario exceeded/);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('viewport resizes the page for the stills after it, and the next scenario starts at the configured size', async () => {
+    h = await createHarness();
+    const browser = await Browser.launch(h.config);
+    try {
+      const file = '.visual-proof/sidecars/phone.vp';
+      const sidecar = parseSidecar(`goto ${INTERACT}\nstill wide\nviewport phone\nstill narrow\n`, file);
+      const gotos = new Map([[1, { url: `${h.appUrl}${INTERACT}`, path: INTERACT }]]);
+      const result = await browser.runScenario({ file, name: 'phone', steps: sidecar.steps, gotos });
+      expect(result.failure).toBeUndefined();
+      const widths = Object.fromEntries(result.stills.map((s) => [s.name, pngSize(s.png).width]));
+      expect(widths).toEqual({ wide: h.config.viewport.width, narrow: 375 });
+      expect(pngSize(result.stills[1]!.png).height).toBeGreaterThanOrEqual(812);
+
+      const again = parseSidecar(`goto ${INTERACT}\nstill s\n`, file);
+      const after = await browser.runScenario({ file, name: 'phone', steps: again.steps, gotos });
+      expect(pngSize(after.stills[0]!.png).width).toBe(h.config.viewport.width);
     } finally {
       await browser.close();
     }

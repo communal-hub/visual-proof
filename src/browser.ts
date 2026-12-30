@@ -57,7 +57,7 @@ export interface CaptureResult {
   layout?: CaptureLayout;
   /** Component files mounted in the page (see {@link Frame.renderedFiles}); absent from fakes. */
   renderedFiles?: string[] | null;
-  /** v0.14: those of `renderedFiles` that are mounted but not displayed; absent when none is. */
+  /** v0.15: those of `renderedFiles` that are mounted but not displayed; absent when none is. */
   hiddenFiles?: string[];
   /** Absent from fakes. */
   timing?: CaptureTiming;
@@ -134,7 +134,7 @@ export interface ScenarioPlan {
    * clicks and fills are typed, and each still shows for `holdMs`. Absent: run as fast as possible, no clip.
    */
   record?: { dir: string; holdMs: number };
-  /** v0.14: asked between steps; true stops the run (a save made what it shows outdated). */
+  /** v0.15: asked between steps; true stops the run (a save made what it shows outdated). */
   overtaken?: () => boolean;
 }
 
@@ -165,7 +165,7 @@ export interface ScenarioResult {
   /** The step that stopped the scenario, if any. */
   failure?: { line: number; text: string; reason: string };
   ms: number;
-  /** v0.14: stopped by `plan.overtaken`; the stills are incomplete and not to be kept. */
+  /** v0.15: stopped by `plan.overtaken`; the stills are incomplete and not to be kept. */
   overtaken?: boolean;
   /** v0.13: how long each step that ran took (ms), in order; the failing step is the last one. */
   steps?: Array<{ line: number; ms: number }>;
@@ -261,7 +261,7 @@ export class Browser implements Capturer {
   /** True for request URLs the configured `blockHosts` / `allowHosts` abort. */
   private readonly isBlocked: (url: string) => boolean;
   private readonly ignoreConsoleError: (message: string, sourceUrl: string) => boolean;
-  /** v0.14: Chromium's resolver does the blocking (and the `before` mapping); null when requests are intercepted instead. */
+  /** v0.15: Chromium's resolver does the blocking (and the `before` mapping); null when requests are intercepted instead. */
   private readonly resolverRules: string | null;
   /** Mask selectors already reported as invalid, so the log says it once. */
   private readonly badMasks = new Set<string>();
@@ -764,7 +764,7 @@ export class Browser implements Capturer {
     }
 
     let error: string | undefined;
-    const { width } = this.config.viewport;
+    const { width } = page.viewportSize() ?? this.config.viewport;
     const masks = await this.maskLocators(page, url);
     if (layout) layout.masked = masks.count;
     const png = await page
@@ -837,7 +837,8 @@ export class Browser implements Capturer {
     const watched = await this.openPage(context);
     const { page } = watched;
     let recorder: ScreenRecorder | undefined;
-    if (plan.record) {
+    // A clip has one size; a scenario that changes the viewport gets stills only.
+    if (plan.record && !plan.steps.some((step) => step.verb === 'viewport')) {
       recorder = new ScreenRecorder(plan.record.dir, plan.name, this.config.viewport, (m) => this.log(m));
       try {
         // The recording should show the app's own transitions; stills disable animations themselves.
@@ -978,6 +979,15 @@ export class Browser implements Capturer {
         }
         const target = await this.findTarget(page, step.selector!, timeout());
         return typeof target === 'string' ? target : null;
+      }
+
+      case 'viewport': {
+        try {
+          await page.setViewportSize({ width: step.width, height: step.height });
+        } catch (err) {
+          return `viewport failed: ${firstLine(err)}`;
+        }
+        return null;
       }
 
       case 'login': {
@@ -1225,7 +1235,7 @@ export class Browser implements Capturer {
       await settle(page);
       fullHeight = await page.evaluate(MEASURE_SCRIPT).then(Number, () => fullHeight);
     }
-    const height = Math.min(Math.max(fullHeight, this.config.viewport.height), maxCaptureHeight);
+    const height = Math.min(Math.max(fullHeight, (page.viewportSize() ?? this.config.viewport).height), maxCaptureHeight);
     const capped = fullHeight > maxCaptureHeight;
     if (prepared.grew) {
       this.log(`capture ${url}: expanded scroll container ${prepared.container} to ${fullHeight}px`);

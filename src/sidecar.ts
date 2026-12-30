@@ -24,7 +24,7 @@ import { globBase } from './trigger/fs-watch.js';
  * line: `click #submit` is a selector). One file is one scenario, named by its filename.
  */
 
-export const SIDECAR_VERBS = ['goto', 'click', 'fill', 'press', 'wait', 'still', 'login'] as const;
+export const SIDECAR_VERBS = ['goto', 'click', 'fill', 'press', 'wait', 'still', 'login', 'viewport'] as const;
 export type SidecarVerb = (typeof SIDECAR_VERBS)[number];
 
 interface StepBase {
@@ -41,7 +41,8 @@ export type SidecarStep =
   | (StepBase & { verb: 'press'; key: string })
   | (StepBase & { verb: 'wait'; selector?: string; ms?: number })
   | (StepBase & { verb: 'still'; name: string })
-  | (StepBase & { verb: 'login'; role: string });
+  | (StepBase & { verb: 'login'; role: string })
+  | (StepBase & { verb: 'viewport'; width: number; height: number });
 
 export interface SidecarError {
   /** 1-based line, or 0 for a problem with the file as a whole. */
@@ -66,6 +67,14 @@ export interface Sidecar {
 export function scenarioHash(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
 }
+
+/** Named sizes for `viewport <name>`. */
+export const VIEWPORT_SIZES: Record<string, { width: number; height: number }> = {
+  phone: { width: 375, height: 812 },
+  tablet: { width: 768, height: 1024 },
+};
+export const MIN_VIEWPORT = 240;
+export const MAX_VIEWPORT = 3840;
 
 /** Longest single `wait <ms>`. */
 export const MAX_WAIT_MS = 30_000;
@@ -172,6 +181,19 @@ export function parseSidecar(text: string, file: string): Sidecar {
         steps.push({ ...base, verb, role: rest });
         return;
       }
+      case 'viewport': {
+        const names = Object.keys(VIEWPORT_SIZES).join(', ');
+        const named = VIEWPORT_SIZES[rest];
+        const size = /^(\d+)(?:\s+|x)(\d+)$/.exec(rest);
+        if (!named && !size) return fail(`viewport needs a name (${names}) or a width and height, e.g. viewport phone or viewport 375 812`);
+        const width = named ? named.width : Number(size![1]);
+        const height = named ? named.height : Number(size![2]);
+        if ([width, height].some((n) => n < MIN_VIEWPORT || n > MAX_VIEWPORT)) {
+          return fail(`viewport width and height must be between ${MIN_VIEWPORT} and ${MAX_VIEWPORT}, got ${width} ${height}`);
+        }
+        steps.push({ ...base, verb, width, height });
+        return;
+      }
       default:
         return fail(`unknown verb ${JSON.stringify(verb)} (the verbs are ${SIDECAR_VERBS.join(', ')})`);
     }
@@ -187,8 +209,9 @@ export function parseSidecar(text: string, file: string): Sidecar {
 }
 
 /**
- * `<selector> <text...>`: the selector is the first whitespace-delimited word, or a quoted string when it
- * contains spaces; the text is the rest of the line, raw, or one quoted string (use `""` for empty text).
+ * `<selector> <text...>`: the selector is the first whitespace-delimited word (whitespace inside `[...]` or `(...)`
+ * does not end it), or a quoted string; the text is the rest of the line, raw, or one quoted string (use `""` for
+ * empty text).
  */
 function parseFill(rest: string): { selector: string; value: string } | { error: string } {
   const usage = 'fill needs a selector and text, e.g. fill [data-test=name] "Ada Lovelace" (use "" for empty text)';
@@ -213,8 +236,34 @@ function readWord(rest: string): { selector: string; rest: string } | { error: s
     if ('error' in quoted) return quoted;
     return { selector: quoted.value, rest: quoted.rest };
   }
-  const space = rest.search(/\s/);
+  const space = selectorEnd(rest);
   return space < 0 ? { selector: rest, rest: '' } : { selector: rest.slice(0, space), rest: rest.slice(space) };
+}
+
+/**
+ * Where an unquoted selector ends: the first whitespace outside `[...]` and `(...)` (and outside quotes within them),
+ * so `[data-test="a b"]` and `button:has-text("Save draft")` are one selector. Brackets that never close fall back
+ * to the first whitespace, as before. -1 when the selector is the whole text.
+ */
+function selectorEnd(text: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+    } else if (depth > 0 && (ch === '"' || ch === "'")) {
+      quote = ch;
+    } else if (ch === '[' || ch === '(') {
+      depth++;
+    } else if ((ch === ']' || ch === ')') && depth > 0) {
+      depth--;
+    } else if (depth === 0 && /\s/.test(ch)) {
+      return i;
+    }
+  }
+  return depth === 0 && quote === null ? -1 : text.search(/\s/);
 }
 
 const ESCAPES: Record<string, string> = { n: '\n', t: '\t', '\\': '\\', '"': '"', "'": "'" };

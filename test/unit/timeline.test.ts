@@ -118,7 +118,7 @@ describe('Timeline eviction', () => {
     expect(fs.readdirSync(path.join(scratch, 'frames'))).toHaveLength(2);
   });
 
-  it("keeps a route's newest frame while an older frame of another route can go (v0.14)", () => {
+  it("keeps a route's newest frame while an older frame of another route can go (v0.15)", () => {
     const tl = new Timeline(scratch, 3);
     tl.append(frame({ route: '/claimed' }), png(1));
     for (let n = 2; n <= 6; n++) tl.append(frame({ route: '/busy' }), png(n));

@@ -60,14 +60,14 @@ export const DEFAULT_REPLAY_MAX_HEIGHT = 1600;
 export const ROLE_NAME = /^[A-Za-z0-9._-]+$/;
 export const DEFAULT_ROLE = 'default';
 
-/** The replay video `finish` builds from the session's frames when ffmpeg is on PATH. */
+/** The replay video `finish` builds from the headlines when ffmpeg is on PATH. */
 export interface ReplayConfig {
   enabled: boolean;
-  /** At most this many frames (the latest) go into the video. */
+  /** At most this many headlines (the first ones) go into the video. */
   maxFrames: number;
-  /** How long each frame is shown. */
+  /** The pace: a before still shows this long, an after still one and a half times as long. */
   secondsPerFrame: number;
-  /** Cap on the canvas height (CSS px); the width is the viewport width. */
+  /** Unused since v0.14 (the canvas is the viewport); still accepted so existing configs load. */
   maxHeight: number;
   /**
    * v0.9: record sidecar scenarios as they run (a cursor gliding to what it clicks, typed fills) and show those clips
@@ -201,7 +201,7 @@ export interface FocusConfig {
   mode: FocusMode;
   /** At most this many impact routes are captured per batch (headlines always are); `0` captures none. */
   maxImpact: number;
-  /** v0.14: at most this many scenarios the claim does not name are replayed because of a change to what they visit. */
+  /** v0.15: at most this many scenarios the claim does not name are replayed because of a change to what they visit. */
   maxScenarios: number;
   /** Routes captured side by side (pages of one browser context), headlines first; scenarios always run alone. */
   impactConcurrency: number;

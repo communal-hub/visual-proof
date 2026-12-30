@@ -11,7 +11,7 @@ afterEach(async () => {
 const PAGE = 'src/pages/Interact.vue';
 const MODAL = 'src/components/ConfirmModal.vue';
 
-it('records a mounted component that v-show hides as hidden, and not once it is shown (v0.14)', async () => {
+it('records a mounted component that v-show hides as hidden, and not once it is shown (v0.15)', async () => {
   h = await createHarness();
   await h.start();
   const page = (e: FrameEvent) => e.frame.route === '/manage/interact';

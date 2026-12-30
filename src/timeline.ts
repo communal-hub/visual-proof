@@ -56,14 +56,14 @@ export interface Frame {
   /**
    * Sidecar frames only: hash of the scenario text the run used. An edited scenario's old before frame is not shown
    * beside a still the new one took, and a frame of a gitignored scenario (which no tree hash covers) is stale once
-   * its file changes. Absent on HEAD frames from before v0.14.
+   * its file changes. Absent on HEAD frames from before v0.15.
    */
   scenarioHash?: string;
-  /** v0.14: those of `renderedFiles` that were mounted but not displayed (a closed panel kept in the page). */
+  /** v0.15: those of `renderedFiles` that were mounted but not displayed (a closed panel kept in the page). */
   hiddenFiles?: string[];
-  /** v0.14: the frame is an error for its console errors alone (see `triage`). */
+  /** v0.15: the frame is an error for its console errors alone (see `triage`). */
   onlyConsoleErrors?: true;
-  /** v0.14: the path the page ended on, when it is not the one that was asked for (a redirect). */
+  /** v0.15: the path the page ended on, when it is not the one that was asked for (a redirect). */
   finalPath?: string;
   /** Path of the PNG relative to the scratch dir. */
   png: string;
@@ -154,7 +154,7 @@ export class Timeline {
     const excess = records.length - this.maxFrames;
     if (excess <= 0) return;
 
-    // Oldest first, but a route's newest frame stays while an older one of another route can go (v0.14): it may be the
+    // Oldest first, but a route's newest frame stays while an older one of another route can go (v0.15): it may be the
     // only proof `finish` has of a screen captured early in a long session.
     const newest = new Map(records.map((r) => [r.route, r.id]));
     const order = [...records.filter((r) => newest.get(r.route) !== r.id), ...records.filter((r) => newest.get(r.route) === r.id)];
